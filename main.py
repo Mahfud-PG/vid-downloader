@@ -18,7 +18,7 @@ from PyQt6.QtMultimediaWidgets import QVideoWidget
 import yt_dlp
 import imageio_ffmpeg
 
-APP_VERSION = "1.2.0"
+APP_VERSION = "1.3.0"
 GITHUB_REPO = "Mahfud-PG/vid-downloader"
 
 def get_ffmpeg_path():
@@ -370,6 +370,9 @@ class VidDownloaderApp(QWidget):
             "pitch_normal": "0 (Nada Asli)",
             "pitch_val": "{} (Semitone)",
             "menu_copy_link": "Salin Link",
+            "menu_play_options": "Opsi Pemutaran",
+            "play_video": "Putar Video",
+            "play_audio_only": "Putar Audio Saja",
             "menu_settings": "Pengaturan",
             "menu_folder": "Ubah Folder Penyimpanan...",
             "menu_theme": "Tema",
@@ -408,6 +411,9 @@ class VidDownloaderApp(QWidget):
             "pitch_normal": "0 (Original Pitch)",
             "pitch_val": "{} (Semitone)",
             "menu_copy_link": "Copy Link",
+            "menu_play_options": "Playback Options",
+            "play_video": "Play Video",
+            "play_audio_only": "Play Audio Only",
             "menu_settings": "Settings",
             "menu_folder": "Change Download Folder...",
             "menu_theme": "Theme",
@@ -796,9 +802,19 @@ class VidDownloaderApp(QWidget):
         from PyQt6.QtGui import QAction
         menu = QMenu(self)
         
-        # Opsi Salin Link (hanya muncul jika ada item yang dipilih)
+        # Opsi Pemutaran & Salin Link (jika ada item yang dipilih)
         selected_items = self.results_list.selectedItems()
         if selected_items:
+            play_menu = menu.addMenu(self.tr("menu_play_options"))
+            play_video_action = QAction(self.tr("play_video"), self)
+            play_video_action.triggered.connect(lambda: self.play_selected_items(video_mode=True))
+            play_menu.addAction(play_video_action)
+
+            play_audio_action = QAction(self.tr("play_audio_only"), self)
+            play_audio_action.triggered.connect(lambda: self.play_selected_items(video_mode=False))
+            play_menu.addAction(play_audio_action)
+            menu.addSeparator()
+
             copy_action = QAction(self.tr("menu_copy_link"), self)
             copy_action.triggered.connect(self.copy_link)
             menu.addAction(copy_action)
@@ -914,7 +930,47 @@ class VidDownloaderApp(QWidget):
 
     def show_help_dialog(self):
         title = "Bantuan & Pintasan" if self.current_lang == "id" else "Help & Shortcuts"
-        text = "FITUR UTAMA:\n- Transpose Nada: Atur nada naik/turun (-6 s/d +6) di Menu Konteks sebelum unduh agar musik langsung tersimpan sesuai nada vokal Anda tanpa mengubah tempo.\n- Mode Pencarian: Tersedia mode 'Lagu / Video Tunggal' atau 'Album Lengkap' di Menu Konteks atau tekan Ctrl+M.\n- Format & Kualitas: Mendukung Video MP4, Audio MP3 (hingga 320kbps), dan WAV Uncompressed PCM (16-bit CD & 24-bit Hi-Res).\n- Antrean Unduhan: Tombol unduh selalu aktif sehingga Anda dapat terus menambahkan lagu/album baru saat unduhan lain sedang berjalan.\n- Tempel Link: Tempel link YouTube, Playlist, atau TikTok untuk langsung diproses.\n\nPINTASAN KEYBOARD (SHORTCUTS):\n- Ctrl+M : Beralih Mode Pencarian (Single <-> Album Lengkap).\n- Panah Bawah (dari kotak teks): Pindah ke daftar hasil.\n- Enter (di daftar hasil): Putar lagu/video untuk percobaan.\n- Spasi: Putar/Jeda (Play/Pause) saat memutar lagu.\n- Panah Atas/Bawah (saat memutar): Naik/turunkan volume.\n- Panah Kanan/Kiri (saat memutar): Maju/mundur 5 detik.\n- Esc (di dalam album): Kembali ke daftar album sebelumnya." if self.current_lang == "id" else "MAIN FEATURES:\n- Transpose Pitch: Shift pitch up/down (-6 to +6) in Context Menu before download so tracks save in your vocal range without altering tempo.\n- Search Mode: Choose between 'Single' or 'Full Album' via Context Menu or press Ctrl+M.\n- Format & Quality: Supports MP4 Video, MP3 Audio (up to 320kbps), and Lossless PCM WAV (16-bit & 24-bit).\n- Download Queue: Persistent download button allows queueing tracks while other downloads run.\n- Paste Link: Paste YouTube, Playlist, or TikTok links directly.\n\nKEYBOARD SHORTCUTS:\n- Ctrl+M : Toggle Search Mode (Single <-> Album).\n- Down Arrow (from text box): Jump to results list.\n- Enter (on results list): Play media for preview.\n- Spacebar: Play/Pause during playback.\n- Up/Down Arrow (during playback): Increase/decrease volume.\n- Right/Left Arrow (during playback): Fast forward/rewind 5 seconds.\n- Esc (inside album): Go back to previous album list."
+        text = ("FITUR UTAMA:\n"
+                "- Transpose Nada Real-Time: Saat memutar video/audio, tekan angka 1 (Turun 1 nada), 2 (Reset normal 0), 3 (Naik 1 nada) seketika tanpa mengubah tempo lagu.\n"
+                "- Opsi Pemutaran: Tekan tombol Aplikasi (klik kanan) pada lagu untuk memilih 'Putar Video' atau 'Putar Audio Saja' secara responsif tanpa menunggu download selesai.\n"
+                "- Mode Pencarian: Tersedia mode 'Lagu / Video Tunggal' atau 'Album Lengkap' di Menu Konteks atau tekan Ctrl+M.\n"
+                "- Format & Kualitas: Mendukung Video MP4, Audio MP3 (hingga 320kbps), dan WAV Uncompressed PCM (16-bit CD & 24-bit Hi-Res).\n"
+                "- Antrean Unduhan: Tombol unduh selalu aktif sehingga Anda dapat terus menambahkan lagu/album baru saat unduhan lain sedang berjalan.\n\n"
+                "PINTASAN PEMUTAR (PLAYER SHORTCUTS):\n"
+                "- 1 : Transpose Turun (-1 semitone)\n"
+                "- 2 : Transpose Normal (0 semitone)\n"
+                "- 3 : Transpose Naik (+1 semitone)\n"
+                "- S : Lambat (0.5x)\n"
+                "- D : Normal (1.0x)\n"
+                "- F : Cepat (2.0x)\n"
+                "- Spasi : Putar / Jeda (Play/Pause)\n"
+                "- Panah Kanan/Kiri : Maju / Mundur 5 detik\n"
+                "- Panah Atas/Bawah : Volume Naik / Turun\n"
+                "- [ / ] : Setel Loop A / Loop B\n"
+                "- \\ : Batalkan Loop\n"
+                "- R : Ulangi Lagu (Repeat Toggle)\n"
+                "- G / A : Lagu Berikutnya / Lagu Sebelumnya\n"
+                "- Esc / Q : Tutup Pemutar\n\n"
+                "PINTASAN UTAMA:\n"
+                "- Ctrl+M : Beralih Mode Pencarian.\n"
+                "- Panah Bawah : Dari kotak pencarian langsung ke daftar hasil.\n"
+                "- Enter : Putar video lagu terpilih.") if self.current_lang == "id" else (
+                "MAIN FEATURES:\n"
+                "- Real-Time Transpose: During playback, press 1 (Down -1), 2 (Normal 0), 3 (Up +1) without altering tempo.\n"
+                "- Playback Options: Press Application Key (right click) on track to choose 'Play Video' or 'Play Audio Only' responsively.\n"
+                "- Search Mode: 'Single Track' or 'Full Album' via Context Menu or Ctrl+M.\n"
+                "- Format & Quality: MP4, MP3, and WAV Lossless PCM.\n\n"
+                "PLAYER SHORTCUTS:\n"
+                "- 1 / 2 / 3 : Transpose Down / Normal / Up\n"
+                "- S / D / F : Slow (0.5x) / Normal (1.0x) / Fast (2.0x)\n"
+                "- Spacebar : Play / Pause\n"
+                "- Right/Left Arrow : Seek 5s\n"
+                "- Up/Down Arrow : Volume\n"
+                "- [ / ] : A-B Loop\n"
+                "- \\ : Clear Loop\n"
+                "- R : Repeat Toggle\n"
+                "- G / A : Next / Previous Track\n"
+                "- Esc / Q : Close Player")
         from PyQt6.QtWidgets import QMessageBox
         QMessageBox.information(self, title, text)
 
@@ -1126,19 +1182,70 @@ del "%~f0"
                 threading.Thread(target=self.bg_fetch_album_tracks, args=(browse_id, album_title), daemon=True).start()
             return
             
+        self.play_selected_items(video_mode=True)
+
+    def play_selected_items(self, video_mode=True):
         selected_items = self.results_list.selectedItems()
         urls_to_play = []
-        if len(selected_items) > 1 and item in selected_items:
+        if selected_items:
             for s_item in selected_items:
                 s_data = s_item.data(Qt.ItemDataRole.UserRole)
                 url = s_data['url'] if isinstance(s_data, dict) else s_data
-                if url: urls_to_play.append(url)
+                if url:
+                    urls_to_play.append(url)
         else:
-            url = data['url'] if isinstance(data, dict) else data
-            if url: urls_to_play.append(url)
-            
-        if not urls_to_play: return
-        
+            url = self.url_entry.text().strip()
+            if url:
+                urls_to_play.append(url)
+                
+        if not urls_to_play:
+            return
+
+        # Check MPV karaoke engine with real-time transpose
+        base_dir = getattr(sys, '_MEIPASS', os.path.dirname(os.path.abspath(__file__)))
+        mpv_candidates = [
+            os.path.join(base_dir, "tools", "mpv", "mpv.exe"),
+            os.path.join(os.path.dirname(sys.executable), "tools", "mpv", "mpv.exe"),
+            r"E:\antigravity\vid downloader\tools\mpv\mpv.exe"
+        ]
+        mpv_exe = next((cand for cand in mpv_candidates if os.path.exists(cand)), None)
+
+        if mpv_exe:
+            tools_dir = os.path.dirname(mpv_exe)
+            script_path = os.path.join(tools_dir, "scripts", "transpose.lua")
+            input_conf_path = os.path.join(tools_dir, "input.conf")
+            mpv_cmd = [
+                mpv_exe,
+                "--force-window=yes",
+                "--keep-open=no",
+                "--autofit=960x540" if video_mode else "--autofit=640x360",
+                f"--title=Vid Downloader - {'Putar Video' if video_mode else 'Putar Audio Saja'}",
+                "--osd-font-size=32",
+                "--osd-color=#FFFF00",
+                "--osd-border-size=2",
+            ]
+            if os.path.exists(input_conf_path):
+                mpv_cmd.append(f"--input-conf={input_conf_path}")
+            if not video_mode:
+                mpv_cmd.append("--video=no")
+                mpv_cmd.append("--ytdl-format=bestaudio/best")
+            else:
+                mpv_cmd.append("--ytdl-format=bestvideo[height<=720]+bestaudio/best[height<=720]/best")
+
+            if os.path.exists(script_path):
+                mpv_cmd.append(f"--script={script_path}")
+
+            mpv_cmd.extend(urls_to_play)
+
+            try:
+                subprocess.Popen(mpv_cmd)
+                status_txt = "Memutar Video..." if video_mode else "Memutar Audio Saja..."
+                self.status_label.setText(status_txt if self.current_lang == "id" else ("Playing Video..." if video_mode else "Playing Audio..."))
+                return
+            except Exception as e:
+                print(f"Gagal menjalankan MPV: {e}")
+
+        # Fallback to CustomPlayerDialog if MPV is not available
         self.player_dialog = CustomPlayerDialog(urls_to_play, self)
         self.player_dialog.exec()
 
