@@ -18,7 +18,7 @@ from PyQt6.QtMultimediaWidgets import QVideoWidget
 import yt_dlp
 import imageio_ffmpeg
 
-APP_VERSION = "1.3.0"
+APP_VERSION = "1.4.0"
 GITHUB_REPO = "Mahfud-PG/vid-downloader"
 
 def get_ffmpeg_path():
@@ -1231,6 +1231,14 @@ del "%~f0"
                 mpv_cmd.append("--ytdl-format=bestaudio/best")
             else:
                 mpv_cmd.append("--ytdl-format=bestvideo[height<=720]+bestaudio/best[height<=720]/best")
+
+            # Optimization for ultra-fast streaming loading
+            mpv_cmd.extend([
+                f"--script-opts=ytdl_hook-ytdl_path={os.path.join(tools_dir, 'yt-dlp.exe')}",
+                "--cache=yes",
+                "--demuxer-max-bytes=20M",
+                "--demuxer-readahead-secs=10"
+            ])
 
             if os.path.exists(script_path):
                 mpv_cmd.append(f"--script={script_path}")
