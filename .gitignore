@@ -1,10 +1,28 @@
 # Build and distribution files
 build/
+build-*/
 dist/
+dist-*/
 installer/
 *.spec
 *.exe
 inno_setup*.exe
+
+# Local build backups and scratch verification artifacts
+backups/
+archive_*.txt
+*_build*.log
+*_report.txt
+RENCANA_*.md
+*_urls*.txt
+verify_*.py
+verify_*.ps1
+mpv_*test*
+find_pl.py
+patch*.py
+formats*.txt
+playbutton_archive*.txt
+search50_*.json
 
 # Media and logs
 *.mp4
@@ -21,3 +39,4 @@ __pycache__/
 .idea/
 Thumbs.db
 Desktop.ini
+bass/

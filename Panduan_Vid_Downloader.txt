@@ -26,12 +26,17 @@ Vid Downloader adalah aplikasi desktop untuk Windows yang dirancang khusus untuk
       - Setelah fokus berada di lagu/video yang diinginkan, tekan tombol "Enter" untuk memutarnya. 
       - Jendela pemutar video akan muncul.
 
-   C. Menyalin Link Video
+   C. Memutar Cepat dengan Tombol Putar
+      - Pilih satu lagu, lalu tekan Tab ke tombol "Putar" dan tekan Spasi/Enter.
+      - Jika yang dipilih adalah album di daftar album, tombol berubah menjadi "Putar Album" dan langsung memutar seluruh lagu album.
+      - Jika beberapa lagu dipilih, tombol berubah menjadi "Putar Pilihan".
+
+   D. Menyalin Link Video
       - Di daftar hasil pencarian, pastikan kursor Anda berada di video yang Anda tuju.
       - Tekan tombol "Aplikasi" (Application Key) pada keyboard Anda (atau klik kanan pada mouse).
       - Pilih "Salin Link" lalu tekan "Enter". Link otomatis tersalin ke Clipboard.
 
-   D. Mengunduh Video/Lagu
+   E. Mengunduh Video/Lagu
       - Pilih video dari daftar pencarian.
       - Tekan tombol "Tab" untuk pindah ke menu Pilihan Format. Gunakan panah atas/bawah untuk memilih Video (MP4) atau Audio (MP3).
       - Tekan tombol "Tab" lagi untuk memilih kualitas (misal: 1080p atau 320kbps).

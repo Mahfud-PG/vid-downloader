@@ -10,7 +10,7 @@ import re
 from PyQt6.QtWidgets import (QApplication, QWidget, QVBoxLayout, QHBoxLayout, 
                              QLabel, QLineEdit, QPushButton, QComboBox, 
                              QProgressBar, QFileDialog, QMessageBox, QGroupBox,
-                             QDialog, QListWidget, QListWidgetItem, QMenu)
+                             QDialog, QListWidget, QListWidgetItem, QMenu, QAbstractItemView)
 from PyQt6.QtCore import pyqtSignal, QObject, Qt, QEvent, QUrl, QSettings, QTimer, QThread
 from PyQt6.QtGui import QDesktopServices
 from PyQt6.QtMultimedia import QMediaPlayer, QAudioOutput
@@ -18,11 +18,124 @@ from PyQt6.QtMultimediaWidgets import QVideoWidget
 import yt_dlp
 import imageio_ffmpeg
 
-APP_VERSION = "1.4.0"
+APP_VERSION = "1.5.0"
 GITHUB_REPO = "Mahfud-PG/vid-downloader"
 
 def get_ffmpeg_path():
     return imageio_ffmpeg.get_ffmpeg_exe()
+
+def order_album_tracks(tracks):
+    """Urutkan track album berdasarkan nomor track; buang duplikat."""
+    seen = set()
+    ordered = []
+    for t in tracks:
+        vid = t.get('videoId')
+        if not vid or vid in seen:
+            continue
+        seen.add(vid)
+        ordered.append(t)
+    numbers = []
+    for t in ordered:
+        try:
+            disc = int(t.get('discNumber') or 1)
+        except (TypeError, ValueError):
+            disc = 1
+        try:
+            numbers.append((disc, int(t.get('trackNumber'))))
+        except (TypeError, ValueError):
+            numbers.append(None)
+    if ordered and all(n is not None for n in numbers) and len(set(numbers)) == len(numbers):
+        ordered = [t for _, t in sorted(zip(numbers, ordered), key=lambda pair: pair[0])]
+    return ordered
+
+MEDIA_EXTS = {'.mp3', '.wav', '.mp4', '.m4a', '.opus', '.webm', '.flac'}
+IMAGE_EXTS = {'.jpg', '.jpeg', '.png', '.webp', '.gif'}
+
+def image_ext_from_magic(path):
+    try:
+        with open(path, 'rb') as f:
+            head = f.read(16)
+        if head.startswith(b'\xff\xd8\xff'):
+            return '.jpg'
+        if head.startswith(b'\x89PNG'):
+            return '.png'
+        if head[:4] == b'RIFF' and head[8:12] == b'WEBP':
+            return '.webp'
+        if head[:6] in (b'GIF87a', b'GIF89a'):
+            return '.gif'
+    except OSError:
+        pass
+    return None
+
+def normalize_album_cover(folder):
+    """Ganti thumbnail album '00. Album - ...' menjadi cover.<ext> yang benar."""
+    try:
+        names = os.listdir(folder)
+    except OSError:
+        return None
+    candidates = [os.path.join(folder, n) for n in names
+                  if os.path.splitext(n)[1].lower() in IMAGE_EXTS
+                  and n.lower().startswith('00. album')]
+    if not candidates:
+        return None
+    src = max(candidates, key=os.path.getsize)
+    ext = image_ext_from_magic(src) or os.path.splitext(src)[1].lower()
+    dest = os.path.join(folder, 'cover' + ext)
+    try:
+        if os.path.exists(dest) and os.path.abspath(dest) != os.path.abspath(src):
+            if os.path.getsize(src) > os.path.getsize(dest):
+                os.replace(src, dest)
+            else:
+                os.remove(src)
+        else:
+            os.replace(src, dest)
+        for extra in candidates:
+            if os.path.exists(extra):
+                os.remove(extra)
+        return dest
+    except OSError:
+        return None
+
+def cleanup_track_images(folder):
+    """Buang thumbnail per-track yang tertinggal; cover.* dipertahankan."""
+    import re
+    try:
+        names = os.listdir(folder)
+    except OSError:
+        return
+    for n in names:
+        ext = os.path.splitext(n)[1].lower()
+        if ext not in IMAGE_EXTS or n.lower().startswith('cover.'):
+            continue
+        if re.match(r'^\d{2}[ .-]', n):
+            try:
+                os.remove(os.path.join(folder, n))
+            except OSError:
+                pass
+
+def media_paths_from_info(info, expected_ext=None):
+    if not info:
+        return []
+    entries = info.get('entries')
+    entries = list(entries) if entries else [info]
+    paths = []
+    for e in entries:
+        if not e:
+            continue
+        for r in (e.get('requested_downloads') or []):
+            p = r.get('filepath')
+            if p:
+                paths.append(p)
+        p = e.get('filepath')
+        if p:
+            paths.append(p)
+    out = []
+    for p in paths:
+        ext = os.path.splitext(p)[1].lower()
+        if ext in MEDIA_EXTS and (expected_ext is None or ext == expected_ext) and os.path.exists(p):
+            if p not in out:
+                out.append(p)
+    return out
 
 class UpdateCheckerThread(QThread):
     update_found = pyqtSignal(str, str, str)  # version, notes, download_url
@@ -104,6 +217,8 @@ class WorkerSignals(QObject):
     finished = pyqtSignal(str, bool)
     all_finished = pyqtSignal(str, bool)
     search_finished = pyqtSignal(list)
+    playlist_ready = pyqtSignal(list, str)
+    play_failed = pyqtSignal(str)
     play_ready = pyqtSignal(str)
 
 class PlayerSignals(QObject):
@@ -366,6 +481,13 @@ class VidDownloaderApp(QWidget):
             "status_found": "Ditemukan {} hasil.",
             "download_btn": "Unduh ({} - {})",
             "download_btn_pitch": "Unduh ({} - {} [Nada: {}])",
+            "play_btn": "Putar",
+            "play_album_btn": "Putar Album",
+            "play_selection_btn": "Putar Pilihan",
+            "play_select_hint": "Pilih lagu atau album dulu, atau masukkan link.",
+            "loading_album_play": "Memuat lagu album...",
+            "playing_album": "Memutar album: {}",
+            "play_album_failed": "Gagal memutar album: {}",
             "menu_pitch": "Transpose Nada",
             "pitch_normal": "0 (Nada Asli)",
             "pitch_val": "{} (Semitone)",
@@ -407,6 +529,13 @@ class VidDownloaderApp(QWidget):
             "status_found": "Found {} results.",
             "download_btn": "Download ({} - {})",
             "download_btn_pitch": "Download ({} - {} [Pitch: {}])",
+            "play_btn": "Play",
+            "play_album_btn": "Play Album",
+            "play_selection_btn": "Play Selection",
+            "play_select_hint": "Select a song or album first, or enter a link.",
+            "loading_album_play": "Loading album tracks...",
+            "playing_album": "Playing album: {}",
+            "play_album_failed": "Could not play album: {}",
             "menu_pitch": "Transpose Pitch",
             "pitch_normal": "0 (Original Pitch)",
             "pitch_val": "{} (Semitone)",
@@ -478,7 +607,12 @@ class VidDownloaderApp(QWidget):
         self.signals.finished.connect(self.download_finished)
         self.signals.all_finished.connect(self.on_all_downloads_finished)
         self.signals.search_finished.connect(self.on_search_finished)
-        
+        self.signals.playlist_ready.connect(self.on_playlist_ready)
+        self.signals.play_failed.connect(self.on_play_failed)
+        self.is_loading_album_play = False
+        self.mpv_process = None
+        self.last_album_key = None
+
         default_download_path = os.path.join(os.path.expanduser("~"), "Downloads", "vid downloader")
         self.download_path = self.settings.value("download_path", default_download_path)
         
@@ -497,6 +631,14 @@ class VidDownloaderApp(QWidget):
 
         # Cek pembaruan di latar belakang secara hening setelah antarmuka muncul
         QTimer.singleShot(2500, lambda: self.check_for_updates(silent=True))
+
+    def closeEvent(self, event):
+        if self.mpv_process is not None and self.mpv_process.poll() is None:
+            try:
+                self.mpv_process.terminate()
+            except Exception:
+                pass
+        super().closeEvent(event)
 
     def changeEvent(self, event):
         if event.type() == QEvent.Type.ActivationChange and self.isActiveWindow():
@@ -594,6 +736,7 @@ class VidDownloaderApp(QWidget):
         url_layout = QHBoxLayout()
         self.url_entry = QLineEdit()
         self.url_entry.returnPressed.connect(self.perform_search_or_resolve)
+        self.url_entry.textChanged.connect(self.update_play_button_text)
         self.url_entry.installEventFilter(self)
         url_layout.addWidget(self.url_entry)
 
@@ -608,7 +751,18 @@ class VidDownloaderApp(QWidget):
         self.results_list.itemActivated.connect(self.on_list_item_activated)
         self.results_list.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
         self.results_list.customContextMenuRequested.connect(self.show_context_menu)
+        self.results_list.itemSelectionChanged.connect(self.update_play_button_text)
         main_layout.addWidget(self.results_list)
+
+        self.play_button = QPushButton(self.tr("play_btn"))
+        font = self.play_button.font()
+        font.setPointSize(12)
+        font.setBold(True)
+        self.play_button.setFont(font)
+        self.play_button.setMinimumHeight(40)
+        self.play_button.setEnabled(False)
+        self.play_button.clicked.connect(self.play_current_selection)
+        main_layout.addWidget(self.play_button)
 
         self.download_button = QPushButton(self.tr("download_btn", self.current_format, self.current_quality))
         font = self.download_button.font()
@@ -633,7 +787,8 @@ class VidDownloaderApp(QWidget):
 
         QWidget.setTabOrder(self.url_entry, self.search_button)
         QWidget.setTabOrder(self.search_button, self.results_list)
-        QWidget.setTabOrder(self.results_list, self.download_button)
+        QWidget.setTabOrder(self.results_list, self.play_button)
+        QWidget.setTabOrder(self.play_button, self.download_button)
 
     def eventFilter(self, source, event):
         # Quick jump to results list or format menu using Down arrow
@@ -657,8 +812,16 @@ class VidDownloaderApp(QWidget):
 
         if event.key() == Qt.Key.Key_Escape:
             if getattr(self, "saved_album_entries", None) is not None:
+                selected = self.results_list.selectedItems()
+                restore_key = None
+                if selected:
+                    data = selected[0].data(Qt.ItemDataRole.UserRole)
+                    if isinstance(data, dict):
+                        restore_key = data.get('browseId')
+                if not restore_key:
+                    restore_key = getattr(self, 'last_album_key', None)
                 self.results_list.clear()
-                self.on_search_finished(self.saved_album_entries)
+                self.on_search_finished(self.saved_album_entries, restore_key=restore_key)
                 self.saved_album_entries = None
                 self.status_label.setText(self.tr("status_found", self.results_list.count()))
             else:
@@ -702,7 +865,7 @@ class VidDownloaderApp(QWidget):
                     self.signals.finished.emit("Error: ytmusicapi belum diinstall.", False)
                     return
                 yt = YTMusic()
-                results = yt.search(clean_query, filter='albums')
+                results = yt.search(clean_query, filter='albums', limit=50)[:50]
                 entries = []
                 for res in results:
                     title = res.get('title', 'Unknown Album')
@@ -733,7 +896,7 @@ class VidDownloaderApp(QWidget):
                         else:
                             entries = [info]
                     else:
-                        info = ydl.extract_info(f"ytsearch10:{query}", download=False)
+                        info = ydl.extract_info(f"ytsearch50:{query}", download=False)
                         entries = info.get('entries', [])
                 
             # Download thumbnails concurrently
@@ -756,7 +919,7 @@ class VidDownloaderApp(QWidget):
         except Exception as e:
             self.signals.finished.emit(f"Error: {str(e)[:50]}", False)
 
-    def on_search_finished(self, entries):
+    def on_search_finished(self, entries, restore_key=None):
         self.results_list.clear()
         self.last_search_entries = entries
         self.status_label.setText(self.tr("status_found", len(entries)))
@@ -793,9 +956,23 @@ class VidDownloaderApp(QWidget):
             
             self.results_list.addItem(list_item)
             
-        if self.results_list.count() > 0:
+        restore_item = None
+        if restore_key:
+            for i in range(self.results_list.count()):
+                it = self.results_list.item(i)
+                data = it.data(Qt.ItemDataRole.UserRole)
+                if isinstance(data, dict) and (data.get('browseId') == restore_key or data.get('url') == restore_key):
+                    restore_item = it
+                    break
+        if restore_item is not None:
+            self.results_list.setFocus()
+            self.results_list.setCurrentItem(restore_item)
+            self.results_list.scrollToItem(restore_item, QAbstractItemView.ScrollHint.PositionAtCenter)
+        elif self.results_list.count() > 0:
             self.results_list.setFocus()
             self.results_list.setCurrentRow(0)
+            self.results_list.scrollToTop()
+        self.update_play_button_text()
 
     def show_context_menu(self, position):
         from PyQt6.QtWidgets import QMenu
@@ -935,7 +1112,8 @@ class VidDownloaderApp(QWidget):
                 "- Opsi Pemutaran: Tekan tombol Aplikasi (klik kanan) pada lagu untuk memilih 'Putar Video' atau 'Putar Audio Saja' secara responsif tanpa menunggu download selesai.\n"
                 "- Mode Pencarian: Tersedia mode 'Lagu / Video Tunggal' atau 'Album Lengkap' di Menu Konteks atau tekan Ctrl+M.\n"
                 "- Format & Kualitas: Mendukung Video MP4, Audio MP3 (hingga 320kbps), dan WAV Uncompressed PCM (16-bit CD & 24-bit Hi-Res).\n"
-                "- Antrean Unduhan: Tombol unduh selalu aktif sehingga Anda dapat terus menambahkan lagu/album baru saat unduhan lain sedang berjalan.\n\n"
+                "- Antrean Unduhan: Tombol unduh selalu aktif sehingga Anda dapat terus menambahkan lagu/album baru saat unduhan lain sedang berjalan.\n"
+                "- Tombol Putar: Putar lagu terpilih, beberapa lagu sekaligus, atau langsung Putar Album dari daftar album.\n\n"
                 "PINTASAN PEMUTAR (PLAYER SHORTCUTS):\n"
                 "- 1 : Transpose Turun (-1 semitone)\n"
                 "- 2 : Transpose Normal (0 semitone)\n"
@@ -959,7 +1137,8 @@ class VidDownloaderApp(QWidget):
                 "- Real-Time Transpose: During playback, press 1 (Down -1), 2 (Normal 0), 3 (Up +1) without altering tempo.\n"
                 "- Playback Options: Press Application Key (right click) on track to choose 'Play Video' or 'Play Audio Only' responsively.\n"
                 "- Search Mode: 'Single Track' or 'Full Album' via Context Menu or Ctrl+M.\n"
-                "- Format & Quality: MP4, MP3, and WAV Lossless PCM.\n\n"
+                "- Format & Quality: MP4, MP3, and WAV Lossless PCM.\n"
+                "- Play Button: Play the selected song, multiple selections, or Play Album directly from the album list.\n\n"
                 "PLAYER SHORTCUTS:\n"
                 "- 1 / 2 / 3 : Transpose Down / Normal / Up\n"
                 "- S / D / F : Slow (0.5x) / Normal (1.0x) / Fast (2.0x)\n"
@@ -1013,6 +1192,7 @@ class VidDownloaderApp(QWidget):
         self.url_label.setText(self.tr(hint_key))
         self.search_button.setText(self.tr("search_btn"))
         self.update_download_button_text()
+        self.update_play_button_text()
         if self.status_label.text() == "Mencari..." or self.status_label.text() == "Searching...":
             self.status_label.setText(self.tr("search_searching"))
 
@@ -1178,17 +1358,110 @@ del "%~f0"
             album_title = data.get('title') or item.text()
             if browse_id:
                 self.saved_album_entries = self.last_search_entries
+                self.last_album_key = browse_id
                 self.status_label.setText(self.tr("search_searching") if self.current_lang == "id" else "Fetching album tracks...")
                 threading.Thread(target=self.bg_fetch_album_tracks, args=(browse_id, album_title), daemon=True).start()
             return
             
         self.play_selected_items(video_mode=True)
 
+    def update_play_button_text(self):
+        if not hasattr(self, 'play_button'):
+            return
+        if getattr(self, 'is_loading_album_play', False):
+            self.play_button.setText(self.tr("loading_album_play"))
+            self.play_button.setEnabled(False)
+            return
+        selected = self.results_list.selectedItems()
+        if not selected:
+            has_link = bool(self.url_entry.text().strip())
+            self.play_button.setText(self.tr("play_btn"))
+            self.play_button.setEnabled(has_link)
+            return
+        if len(selected) > 1:
+            self.play_button.setText(self.tr("play_selection_btn"))
+        else:
+            data = selected[0].data(Qt.ItemDataRole.UserRole)
+            is_album = isinstance(data, dict) and data.get('__is_ytmusic_album')
+            self.play_button.setText(self.tr("play_album_btn") if is_album else self.tr("play_btn"))
+        self.play_button.setEnabled(True)
+
+    def play_current_selection(self):
+        selected = self.results_list.selectedItems()
+        if not selected:
+            url = self.url_entry.text().strip()
+            if url:
+                self._open_player([url], video_mode=True)
+            else:
+                self.status_label.setText(self.tr("play_select_hint"))
+            return
+
+        if len(selected) == 1:
+            data = selected[0].data(Qt.ItemDataRole.UserRole)
+            if isinstance(data, dict) and data.get('__is_ytmusic_album'):
+                browse_id = data.get('browseId')
+                album_title = data.get('title') or selected[0].text()
+                if browse_id:
+                    self.is_loading_album_play = True
+                    self.update_play_button_text()
+                    self.status_label.setText(self.tr("loading_album_play"))
+                    threading.Thread(target=self.bg_fetch_album_for_play,
+                                     args=(browse_id, album_title), daemon=True).start()
+                else:
+                    self.status_label.setText(self.tr("play_album_failed", "album tidak memiliki ID"))
+                return
+
+        urls = []
+        for item in sorted(selected, key=self.results_list.row):
+            data = item.data(Qt.ItemDataRole.UserRole)
+            url = data.get('url') if isinstance(data, dict) else data
+            if url:
+                urls.append(url)
+        if urls:
+            self._open_player(urls, video_mode=True)
+
+    def bg_fetch_album_for_play(self, browse_id, album_title):
+        try:
+            from ytmusicapi import YTMusic
+            yt = YTMusic()
+            album = yt.get_album(browse_id)
+            ordered_tracks = order_album_tracks(album.get('tracks', []))
+            try:
+                log_path = os.path.join(tempfile.gettempdir(), "VidDownloader_album_order.log")
+                with open(log_path, "w", encoding="utf-8") as log:
+                    log.write(f"{album_title}\n")
+                    for i, t in enumerate(ordered_tracks):
+                        log.write(f"{i+1}. [{t.get('discNumber')}/{t.get('trackNumber')}] "
+                                  f"{t.get('title')} {t.get('videoId')}\n")
+            except Exception:
+                pass
+            urls = []
+            for t in ordered_tracks:
+                vid = t.get('videoId')
+                if vid:
+                    urls.append(f"https://music.youtube.com/watch?v={vid}")
+            if not urls:
+                raise RuntimeError("album tidak memiliki lagu yang bisa diputar")
+            self.signals.playlist_ready.emit(urls, album_title)
+        except Exception as e:
+            self.signals.play_failed.emit(str(e)[:120])
+
+    def on_playlist_ready(self, urls, album_title):
+        self.is_loading_album_play = False
+        self.update_play_button_text()
+        self.status_label.setText(self.tr("playing_album", album_title))
+        self._open_player(urls, video_mode=True)
+
+    def on_play_failed(self, message):
+        self.is_loading_album_play = False
+        self.update_play_button_text()
+        self.status_label.setText(self.tr("play_album_failed", message))
+
     def play_selected_items(self, video_mode=True):
         selected_items = self.results_list.selectedItems()
         urls_to_play = []
         if selected_items:
-            for s_item in selected_items:
+            for s_item in sorted(selected_items, key=self.results_list.row):
                 s_data = s_item.data(Qt.ItemDataRole.UserRole)
                 url = s_data['url'] if isinstance(s_data, dict) else s_data
                 if url:
@@ -1197,10 +1470,13 @@ del "%~f0"
             url = self.url_entry.text().strip()
             if url:
                 urls_to_play.append(url)
-                
+
         if not urls_to_play:
             return
 
+        self._open_player(urls_to_play, video_mode)
+
+    def _open_player(self, urls_to_play, video_mode=True):
         # Check MPV karaoke engine with real-time transpose
         base_dir = getattr(sys, '_MEIPASS', os.path.dirname(os.path.abspath(__file__)))
         mpv_candidates = [
@@ -1213,19 +1489,19 @@ del "%~f0"
         if mpv_exe:
             tools_dir = os.path.dirname(mpv_exe)
             script_path = os.path.join(tools_dir, "scripts", "transpose.lua")
-            input_conf_path = os.path.join(tools_dir, "input.conf")
             mpv_cmd = [
                 mpv_exe,
                 "--force-window=yes",
                 "--keep-open=no",
+                "--shuffle=no",
+                "--playlist-start=0",
+                "--no-resume-playback",
                 "--autofit=960x540" if video_mode else "--autofit=640x360",
                 f"--title=Vid Downloader - {'Putar Video' if video_mode else 'Putar Audio Saja'}",
                 "--osd-font-size=32",
                 "--osd-color=#FFFF00",
                 "--osd-border-size=2",
             ]
-            if os.path.exists(input_conf_path):
-                mpv_cmd.append(f"--input-conf={input_conf_path}")
             if not video_mode:
                 mpv_cmd.append("--video=no")
                 mpv_cmd.append("--ytdl-format=bestaudio/best")
@@ -1246,7 +1522,12 @@ del "%~f0"
             mpv_cmd.extend(urls_to_play)
 
             try:
-                subprocess.Popen(mpv_cmd)
+                if self.mpv_process is not None and self.mpv_process.poll() is None:
+                    try:
+                        self.mpv_process.terminate()
+                    except Exception:
+                        pass
+                self.mpv_process = subprocess.Popen(mpv_cmd)
                 status_txt = "Memutar Video..." if video_mode else "Memutar Audio Saja..."
                 self.status_label.setText(status_txt if self.current_lang == "id" else ("Playing Video..." if video_mode else "Playing Audio..."))
                 return
@@ -1269,9 +1550,12 @@ del "%~f0"
 
     def on_all_downloads_finished(self, message, success):
         self.progress_bar.hide()
-        self.status_label.setText(self.tr("all_done"))
+        self.status_label.setText(message)
         self.download_button.setEnabled(True)
-        QMessageBox.information(self, self.tr("success"), self.tr("all_done"))
+        if success:
+            QMessageBox.information(self, self.tr("success"), message)
+        else:
+            QMessageBox.warning(self, self.tr("error"), message)
         self.url_entry.setFocus()
         self.url_entry.selectAll()
 
@@ -1350,6 +1634,8 @@ del "%~f0"
         threading.Thread(target=self.queue_worker, daemon=True).start()
 
     def queue_worker(self):
+        total_success = 0
+        all_failures = []
         while not self.download_queue.empty():
             try:
                 task = self.download_queue.get_nowait()
@@ -1361,10 +1647,41 @@ del "%~f0"
             quality_choice = task['quality']
             pitch_choice = task.get('pitch', 0)
 
-            self.download_process_task(items_data, format_choice, quality_choice, pitch_choice)
+            success, failures = self.download_process_task(items_data, format_choice, quality_choice, pitch_choice)
+            total_success += success
+            all_failures.extend(failures)
 
         self.is_downloading = False
-        self.signals.all_finished.emit(self.tr("all_done"), True)
+        if all_failures:
+            details = "; ".join(f"{t}: {e}" for t, e in all_failures[:3])
+            if self.current_lang == "id":
+                msg = f"Selesai: {total_success} berhasil, {len(all_failures)} gagal. {details}"
+            else:
+                msg = f"Finished: {total_success} succeeded, {len(all_failures)} failed. {details}"
+            self.signals.all_finished.emit(msg, False)
+        else:
+            self.signals.all_finished.emit(self.tr("all_done"), True)
+
+    def _fallback_ydl_opts(self, opts):
+        fallback = dict(opts)
+        fallback['writethumbnail'] = False
+        pps = [pp for pp in opts.get('postprocessors', []) if pp.get('key') != 'EmbedThumbnail']
+        if pps:
+            fallback['postprocessors'] = pps
+        else:
+            fallback.pop('postprocessors', None)
+        return fallback
+
+    def _run_one_download(self, opts, url):
+        with yt_dlp.YoutubeDL(opts) as ydl:
+            return ydl.extract_info(url, download=True)
+
+    def _track_url(self, entry):
+        url = entry.get('webpage_url') or entry.get('url')
+        if isinstance(url, str) and url.startswith('http'):
+            return url
+        vid = entry.get('id') or entry.get('video_id')
+        return f"https://www.youtube.com/watch?v={vid}" if vid else None
 
     def download_process_task(self, items_data, format_choice, quality_choice, pitch_choice=0):
         ffmpeg_loc = get_ffmpeg_path()
@@ -1373,10 +1690,10 @@ del "%~f0"
             'ffmpeg_location': ffmpeg_loc,
             'quiet': True,
             'no_warnings': True,
+            'ignoreerrors': True,
             'extractor_args': {'youtube': ['player_client=android,web']},
         }
 
-        # Hitung faktor pitch scale untuk rubberband jika ada transpose
         rubberband_filter = []
         if pitch_choice != 0:
             pitch_scale = 2.0 ** (float(pitch_choice) / 12.0)
@@ -1399,6 +1716,7 @@ del "%~f0"
                     'ffmpeg': ffmpeg_args
                 }
             })
+            expected_ext = '.wav'
         elif format_choice == "Audio (MP3)":
             bitrate = "320" if "320" in quality_choice else "128"
             postprocessor_dict = {
@@ -1421,6 +1739,7 @@ del "%~f0"
                     'ffmpeg': rubberband_filter
                 }
             base_ydl_opts.update(postprocessor_dict)
+            expected_ext = '.mp3'
         else: # Video (MP4)
             if "1080p" in quality_choice:
                 base_ydl_opts['format'] = 'bestvideo[height<=1080][ext=mp4]+bestaudio[ext=m4a]/best[height<=1080][ext=mp4]/best'
@@ -1430,65 +1749,108 @@ del "%~f0"
                 base_ydl_opts['format'] = 'bestvideo[height<=480][ext=mp4]+bestaudio[ext=m4a]/best[height<=480][ext=mp4]/best'
             else:
                 base_ydl_opts['format'] = 'bestvideo[ext=mp4]+bestaudio[ext=m4a]/best[ext=mp4]/best'
-            
+
             if rubberband_filter:
                 base_ydl_opts['postprocessor_args'] = {
                     'ffmpeg': rubberband_filter
                 }
             base_ydl_opts['merge_output_format'] = 'mp4'
+            expected_ext = '.mp4'
 
         total_items = len(items_data)
-        try:
-            for idx, data in enumerate(items_data):
-                url = data['url']
-                pl_title = data.get('playlist_title')
-                pl_idx = data.get('playlist_index')
-                is_album = data.get('__is_ytmusic_album')
-                title = data.get('title', 'Media')
+        total_success = 0
+        failures = []
+        folders = set()
 
-                self.current_download_info = {
-                    'title': title,
-                    'idx': idx + 1,
-                    'total': total_items,
-                    'queue_remaining': self.download_queue.qsize()
-                }
-                
-                is_multi = total_items > 1
-                
-                if is_album:
-                    current_dl_path = self.download_path
-                    album_folder_name = data.get('title')
-                    if album_folder_name:
-                        import re
-                        clean_pl_title = re.sub(r'[\\/*?:"<>|]', "", album_folder_name).strip()
-                        filename_tmpl = f"{clean_pl_title}/%(playlist_index)02d. %(title)s.%(ext)s"
-                    else:
-                        filename_tmpl = "%(playlist_title)s/%(playlist_index)02d. %(title)s.%(ext)s"
+        for idx, data in enumerate(items_data):
+            url = data['url']
+            pl_title = data.get('playlist_title')
+            pl_idx = data.get('playlist_index')
+            is_album = data.get('__is_ytmusic_album')
+            title = data.get('title', 'Media')
+
+            self.current_download_info = {
+                'title': title,
+                'idx': idx + 1,
+                'total': total_items,
+                'queue_remaining': self.download_queue.qsize()
+            }
+
+            is_multi = total_items > 1
+
+            if is_album and data.get('title'):
+                import re
+                clean_pl_title = re.sub(r'[\\/*?:"<>|]', "", data.get('title')).strip()
+                current_dl_path = os.path.join(self.download_path, clean_pl_title)
+                filename_tmpl = "%(playlist_index)02d. %(title)s.%(ext)s"
+            elif is_album:
+                current_dl_path = self.download_path
+                filename_tmpl = "%(playlist_title)s/%(playlist_index)02d. %(title)s.%(ext)s"
+            else:
+                if pl_title:
+                    import re
+                    clean_pl_title = re.sub(r'[\\/*?:"<>|]', "", pl_title).strip()
+                    current_dl_path = os.path.join(self.download_path, clean_pl_title)
                 else:
-                    if pl_title:
-                        import re
-                        clean_pl_title = re.sub(r'[\\/*?:"<>|]', "", pl_title).strip()
-                        current_dl_path = os.path.join(self.download_path, clean_pl_title)
-                    else:
-                        current_dl_path = self.download_path
-                        
-                    if pl_idx is not None:
-                        filename_tmpl = f"{pl_idx:02d} - %(title)s.%(ext)s"
-                    elif is_multi:
-                        filename_tmpl = f"{(idx+1):02d} - %(title)s.%(ext)s"
-                    else:
-                        filename_tmpl = "%(title)s.%(ext)s"
-                    
-                os.makedirs(current_dl_path, exist_ok=True)
-                
-                ydl_opts = base_ydl_opts.copy()
-                ydl_opts['outtmpl'] = os.path.join(current_dl_path, filename_tmpl)
-                
-                with yt_dlp.YoutubeDL(ydl_opts) as ydl:
-                    ydl.download([url])
-                    
-        except Exception as e:
-            print(f"Download task error: {e}")
+                    current_dl_path = self.download_path
+
+                if pl_idx is not None:
+                    filename_tmpl = f"{pl_idx:02d} - %(title)s.%(ext)s"
+                elif is_multi:
+                    filename_tmpl = f"{(idx+1):02d} - %(title)s.%(ext)s"
+                else:
+                    filename_tmpl = "%(title)s.%(ext)s"
+
+            os.makedirs(current_dl_path, exist_ok=True)
+            folders.add(current_dl_path)
+
+            ydl_opts = base_ydl_opts.copy()
+            ydl_opts['outtmpl'] = os.path.join(current_dl_path, filename_tmpl)
+
+            try:
+                info = self._run_one_download(ydl_opts, url)
+                entries = list(info.get('entries') or []) if info and info.get('entries') else ([info] if info else [])
+                entries = [e for e in entries if e]
+
+                if not entries:
+                    failures.append((title, 'tidak ada hasil unduhan'))
+                    continue
+
+                # If extraction produced nothing at all, retry once without thumbnail embedding.
+                if not entries:
+                    info = self._run_one_download(self._fallback_ydl_opts(ydl_opts), url)
+                    entries = list(info.get('entries') or []) if info and info.get('entries') else ([info] if info else [])
+                    entries = [e for e in entries if e]
+
+                for j, entry in enumerate(entries):
+                    if media_paths_from_info(entry, expected_ext):
+                        total_success += 1
+                        continue
+
+                    track_url = self._track_url(entry)
+                    if not track_url:
+                        failures.append((entry.get('title') or title, 'URL lagu tidak tersedia'))
+                        continue
+
+                    retry_opts = self._fallback_ydl_opts(ydl_opts)
+                    if info and info.get('entries'):
+                        retry_opts['outtmpl'] = os.path.join(current_dl_path, f"{j+1:02d}. %(title)s.%(ext)s")
+                    try:
+                        retry_info = self._run_one_download(retry_opts, track_url)
+                        if media_paths_from_info(retry_info, expected_ext):
+                            total_success += 1
+                        else:
+                            failures.append((entry.get('title') or title, 'file media tidak ditemukan'))
+                    except Exception as retry_error:
+                        failures.append((entry.get('title') or title, str(retry_error)[:100]))
+            except Exception as e:
+                failures.append((title, str(e)[:100]))
+
+        for folder in folders:
+            normalize_album_cover(folder)
+            cleanup_track_images(folder)
+
+        return total_success, failures
 
 
 if __name__ == "__main__":

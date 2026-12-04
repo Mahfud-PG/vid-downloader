@@ -9,6 +9,7 @@
 - **Pencarian Cepat & Langsung:** Cari video cukup dengan mengetik judul lagu/video atau menempelkan URL YouTube.
 - **Format & Kualitas Fleksibel:** Unduh dalam format Video (MP4) hingga resolusi 1080p, atau Audio (MP3) jernih hingga 320kbps.
 - **Pemutar Bawaan (Preview):** Dengarkan atau tonton langsung video sebelum memutuskan untuk mengunduhnya.
+- **Tombol Putar:** Putar lagu terpilih, beberapa lagu sekaligus, atau langsung Putar Album dari daftar album.
 - **Salin Tautan Mudah:** Dukungan tombol Aplikasi / klik kanan untuk menyalin URL ke clipboard seketika.
 - **Aksesibilitas Penuh (Screen Reader Friendly):** Seluruh elemen, label, dan pintasan keyboard dirancang optimal untuk NVDA, JAWS, dan pembaca layar Windows lainnya.
 
