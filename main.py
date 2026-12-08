@@ -3,6 +3,8 @@ import sys
 import threading
 import queue
 import urllib.request
+import urllib.error
+import urllib.parse
 import json
 import tempfile
 import subprocess
@@ -18,7 +20,7 @@ from PyQt6.QtMultimediaWidgets import QVideoWidget
 import yt_dlp
 import imageio_ffmpeg
 
-APP_VERSION = "1.5.0"
+APP_VERSION = "1.5.1"
 GITHUB_REPO = "Mahfud-PG/vid-downloader"
 
 def get_ffmpeg_path():
@@ -148,37 +150,84 @@ class UpdateCheckerThread(QThread):
         self.repo_name = repo_name
         self.silent = silent
 
+    @staticmethod
+    def _parse_ver(v_str):
+        parts = []
+        for part in v_str.split("."):
+            digits = "".join(c for c in part if c.isdigit())
+            if digits:
+                parts.append(int(digits))
+        return parts
+
+    def _fetch_latest_via_api(self):
+        url = f"https://api.github.com/repos/{self.repo_name}/releases/latest"
+        req = urllib.request.Request(url, headers={"User-Agent": "VidDownloader-App"})
+        with urllib.request.urlopen(req, timeout=10) as resp:
+            data = json.loads(resp.read().decode("utf-8"))
+        tag = data.get("tag_name", "").lstrip("v")
+        body = data.get("body", "Pembaruan versi baru tersedia.")
+        dl_url = None
+        for a in data.get("assets", []):
+            name = a.get("name", "").lower()
+            if name.endswith(".exe"):
+                dl_url = a.get("browser_download_url")
+                break
+        return tag, body, dl_url
+
+    def _fetch_latest_via_web(self):
+        latest_url = f"https://github.com/{self.repo_name}/releases/latest"
+        req = urllib.request.Request(latest_url, headers={"User-Agent": "VidDownloader-App"})
+        with urllib.request.urlopen(req, timeout=10) as resp:
+            final_url = resp.geturl()
+        if "/releases/tag/" not in final_url:
+            raise RuntimeError("Tag rilis terbaru tidak ditemukan di halaman GitHub Releases.")
+        raw_tag = urllib.parse.unquote(
+            final_url.rstrip("/").split("/releases/tag/")[-1].split("?")[0].split("#")[0]
+        )
+        tag = raw_tag.lstrip("v")
+        encoded_tag = urllib.parse.quote(raw_tag, safe="")
+        dl_url = None
+
+        assets_url = f"https://github.com/{self.repo_name}/releases/expanded_assets/{encoded_tag}"
+        try:
+            assets_req = urllib.request.Request(assets_url, headers={"User-Agent": "VidDownloader-App"})
+            with urllib.request.urlopen(assets_req, timeout=10) as assets_resp:
+                html = assets_resp.read().decode("utf-8", errors="replace")
+            links = re.findall(r'href="([^"]+\.exe)"', html, re.IGNORECASE)
+            if links:
+                href = links[0]
+                dl_url = f"https://github.com{href}" if href.startswith("/") else href
+        except Exception:
+            dl_url = None
+
+        if not dl_url:
+            candidate_url = f"https://github.com/{self.repo_name}/releases/download/{encoded_tag}/VidDownloader.exe"
+            head_req = urllib.request.Request(
+                candidate_url, method="HEAD", headers={"User-Agent": "VidDownloader-App"}
+            )
+            with urllib.request.urlopen(head_req, timeout=10):
+                dl_url = candidate_url
+
+        return tag, "Pembaruan versi baru tersedia di GitHub Releases.", dl_url
+
     def run(self):
         try:
-            url = f"https://api.github.com/repos/{self.repo_name}/releases/latest"
-            req = urllib.request.Request(url, headers={"User-Agent": "VidDownloader-App"})
-            with urllib.request.urlopen(req, timeout=10) as resp:
-                data = json.loads(resp.read().decode("utf-8"))
-                tag = data.get("tag_name", "").lstrip("v")
-                body = data.get("body", "Pembaruan versi baru tersedia.")
-                assets = data.get("assets", [])
-                dl_url = None
-                for a in assets:
-                    name = a.get("name", "").lower()
-                    if name.endswith(".exe"):
-                        dl_url = a.get("browser_download_url")
-                        break
+            try:
+                tag, body, dl_url = self._fetch_latest_via_api()
+            except urllib.error.HTTPError as http_err:
+                try:
+                    http_err.close()
+                except Exception:
+                    pass
+                tag, body, dl_url = self._fetch_latest_via_web()
 
-                def parse_ver(v_str):
-                    parts = []
-                    for part in v_str.split("."):
-                        digits = "".join(c for c in part if c.isdigit())
-                        if digits:
-                            parts.append(int(digits))
-                    return parts
+            remote_v = self._parse_ver(tag)
+            local_v = self._parse_ver(self.current_version)
 
-                remote_v = parse_ver(tag)
-                local_v = parse_ver(self.current_version)
-
-                if dl_url and remote_v > local_v:
-                    self.update_found.emit(tag, body, dl_url)
-                else:
-                    self.no_update.emit(self.current_version)
+            if dl_url and remote_v > local_v:
+                self.update_found.emit(tag, body, dl_url)
+            else:
+                self.no_update.emit(self.current_version)
         except Exception as e:
             self.error_occurred.emit(str(e))
 
@@ -1255,7 +1304,12 @@ class VidDownloaderApp(QWidget):
     def on_update_error(self, err, silent):
         if not silent:
             self.status_label.setText("")
-            QMessageBox.warning(self, "Pembaruan", f"Gagal memeriksa pembaruan:\n{err}")
+            releases_url = f"https://github.com/{GITHUB_REPO}/releases/latest"
+            QMessageBox.warning(
+                self,
+                "Pembaruan",
+                f"Gagal memeriksa pembaruan:\n{err}\n\nAnda dapat mengunduh versi terbaru secara manual di:\n{releases_url}"
+            )
 
     def start_downloading_update(self, dl_url, tag):
         self.progress_bar.setValue(0)
