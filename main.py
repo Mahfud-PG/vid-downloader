@@ -9,10 +9,15 @@ import json
 import tempfile
 import subprocess
 import re
+import shutil
+import uuid
+import ctypes
+from datetime import datetime
 from PyQt6.QtWidgets import (QApplication, QWidget, QVBoxLayout, QHBoxLayout, 
                              QLabel, QLineEdit, QPushButton, QComboBox, 
                              QProgressBar, QFileDialog, QMessageBox, QGroupBox,
-                             QDialog, QListWidget, QListWidgetItem, QMenu, QAbstractItemView)
+                             QDialog, QListWidget, QListWidgetItem, QMenu, QAbstractItemView,
+                             QInputDialog, QFrame)
 from PyQt6.QtCore import pyqtSignal, QObject, Qt, QEvent, QUrl, QSettings, QTimer, QThread
 from PyQt6.QtGui import QDesktopServices
 from PyQt6.QtMultimedia import QMediaPlayer, QAudioOutput
@@ -20,7 +25,7 @@ from PyQt6.QtMultimediaWidgets import QVideoWidget
 import yt_dlp
 import imageio_ffmpeg
 
-APP_VERSION = "1.5.1"
+APP_VERSION = "1.6.0"
 GITHUB_REPO = "Mahfud-PG/vid-downloader"
 
 def get_ffmpeg_path():
@@ -138,6 +143,297 @@ def media_paths_from_info(info, expected_ext=None):
             if p not in out:
                 out.append(p)
     return out
+
+PLAYLIST_SCHEMA = 1
+PLAYLIST_NAME_MAX = 60
+PLAYLIST_DIR_NAME = "VidDownloader"
+PLAYLIST_FILE_NAME = "playlists.json"
+PLAYER_STATE_FILE_NAME = "player_state.txt"
+
+
+def default_playlist_dir():
+    base = os.environ.get("APPDATA") or os.path.expanduser("~")
+    return os.path.join(base, PLAYLIST_DIR_NAME)
+
+
+def default_playlist_path():
+    return os.path.join(default_playlist_dir(), PLAYLIST_FILE_NAME)
+
+
+def default_player_state_path():
+    """Berkas kecil tempat transpose.lua menyimpan status repeat (R)."""
+    return os.path.join(default_playlist_dir(), PLAYER_STATE_FILE_NAME)
+
+
+def video_id_from_url(url):
+    """Ambil video ID YouTube; None kalau bukan URL YouTube yang dikenali."""
+    if not url or not isinstance(url, str):
+        return None
+    try:
+        parsed = urllib.parse.urlparse(url.strip())
+    except ValueError:
+        return None
+    host = (parsed.netloc or "").lower()
+    if host.startswith("www."):
+        host = host[4:]
+    if host == "youtu.be":
+        vid = parsed.path.strip("/").split("/")[0]
+        return vid or None
+    if host in ("youtube.com", "m.youtube.com", "music.youtube.com",
+                "youtube-nocookie.com"):
+        path = parsed.path or ""
+        for prefix in ("/shorts/", "/embed/", "/live/"):
+            if path.startswith(prefix):
+                parts = [p for p in path.split("/") if p]
+                return parts[1] if len(parts) > 1 else None
+        qs = urllib.parse.parse_qs(parsed.query)
+        vid = (qs.get("v") or [""])[0]
+        return vid or None
+    return None
+
+
+def playlist_item_from_result(data):
+    """Ubah data baris hasil pencarian menjadi item playlist kanonik."""
+    if not isinstance(data, dict):
+        return None
+    title = (data.get("title") or "").strip()
+    if data.get("__is_ytmusic_album"):
+        browse_id = (data.get("browseId") or "").strip()
+        if not browse_id:
+            return None
+        try:
+            count = int(data.get("track_count") or 0)
+        except (TypeError, ValueError):
+            count = 0
+        return {
+            "kind": "album",
+            "browse_id": browse_id,
+            "title": title or "Album",
+            "track_count": count,
+        }
+    url = (data.get("url") or "").strip()
+    if not url:
+        return None
+    key = video_id_from_url(url) or url
+    raw_duration = data.get("duration")
+    try:
+        duration = int(raw_duration) if raw_duration else None
+    except (TypeError, ValueError):
+        duration = None
+    return {
+        "kind": "song",
+        "video_id": key,
+        "url": url,
+        "title": title or url,
+        "channel": (data.get("channel") or data.get("uploader") or "").strip(),
+        "duration": duration,
+    }
+
+
+def _now_iso():
+    return datetime.now().isoformat(timespec="seconds")
+
+
+class PlaylistStore:
+    """Penyimpanan playlist bernama di satu file JSON, penulisan atomik."""
+
+    SCHEMA = PLAYLIST_SCHEMA
+
+    def __init__(self, path=None):
+        self.path = path or default_playlist_path()
+        self.data = {"schema": self.SCHEMA, "playlists": []}
+        self.load()
+
+    # ---------- baca/tulis file ----------
+    def load(self):
+        self.data = {"schema": self.SCHEMA, "playlists": []}
+        if not os.path.exists(self.path):
+            return
+        try:
+            with open(self.path, "r", encoding="utf-8") as f:
+                raw = json.load(f)
+        except (OSError, ValueError):
+            self._quarantine()
+            return
+        if not isinstance(raw, dict) or not isinstance(raw.get("playlists"), list):
+            self._quarantine()
+            return
+        clean, seen = [], set()
+        for pl in raw["playlists"]:
+            if not isinstance(pl, dict):
+                continue
+            pid, name = pl.get("id"), pl.get("name")
+            if not isinstance(pid, str) or not pid or pid in seen:
+                continue
+            if not isinstance(name, str) or not name.strip():
+                continue
+            seen.add(pid)
+            items = pl.get("items")
+            clean.append({
+                "id": pid,
+                "name": name.strip()[:PLAYLIST_NAME_MAX],
+                "created_at": str(pl.get("created_at") or ""),
+                "items": [i for i in items if isinstance(i, dict)] if isinstance(items, list) else [],
+            })
+        self.data = {"schema": self.SCHEMA, "playlists": clean}
+
+    def _quarantine(self):
+        stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+        target = os.path.join(os.path.dirname(self.path), f"playlists.corrupt-{stamp}.json")
+        try:
+            os.replace(self.path, target)
+        except OSError:
+            pass
+
+    def save(self):
+        folder = os.path.dirname(self.path)
+        if folder:
+            os.makedirs(folder, exist_ok=True)
+        tmp = self.path + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(self.data, f, ensure_ascii=False, indent=2)
+            f.flush()
+            os.fsync(f.fileno())
+        if os.path.exists(self.path):
+            try:
+                shutil.copy2(self.path, self.path + ".bak")
+            except OSError:
+                pass
+        os.replace(tmp, self.path)
+
+    # ---------- playlist ----------
+    def list_playlists(self):
+        return list(self.data["playlists"])
+
+    def get(self, pid):
+        for pl in self.data["playlists"]:
+            if pl["id"] == pid:
+                return pl
+        return None
+
+    def _new_id(self):
+        existing = {pl["id"] for pl in self.data["playlists"]}
+        while True:
+            pid = "pl_" + uuid.uuid4().hex[:8]
+            if pid not in existing:
+                return pid
+
+    def _validate_name(self, raw, exclude_pid=None):
+        if not isinstance(raw, str):
+            raise ValueError("empty")
+        name = re.sub(r"\s+", " ", raw).strip()
+        if not name:
+            raise ValueError("empty")
+        if len(name) > PLAYLIST_NAME_MAX:
+            raise ValueError("toolong")
+        for pl in self.data["playlists"]:
+            if exclude_pid and pl["id"] == exclude_pid:
+                continue
+            if pl["name"].casefold() == name.casefold():
+                raise ValueError("duplicate")
+        return name
+
+    def create(self, name):
+        clean = self._validate_name(name)
+        pl = {"id": self._new_id(), "name": clean, "created_at": _now_iso(), "items": []}
+        self.data["playlists"].append(pl)
+        self.save()
+        return pl
+
+    def rename(self, pid, name):
+        pl = self.get(pid)
+        if not pl:
+            return False
+        clean = self._validate_name(name, exclude_pid=pid)
+        pl["name"] = clean
+        self.save()
+        return True
+
+    def delete(self, pid):
+        pl = self.get(pid)
+        if not pl:
+            return False
+        self.data["playlists"].remove(pl)
+        self.save()
+        return True
+
+    # ---------- item ----------
+    def item_count(self, pid):
+        pl = self.get(pid)
+        return len(pl["items"]) if pl else 0
+
+    def _normalize_item(self, item):
+        kind = item.get("kind")
+        if kind == "song":
+            key = (item.get("video_id") or "").strip()
+            if not key:
+                return None
+            return {
+                "kind": "song",
+                "video_id": key,
+                "url": (item.get("url") or "").strip(),
+                "title": (item.get("title") or key).strip(),
+                "channel": (item.get("channel") or "").strip(),
+                "duration": item.get("duration"),
+                "added_at": _now_iso(),
+            }
+        if kind == "album":
+            key = (item.get("browse_id") or "").strip()
+            if not key:
+                return None
+            try:
+                count = int(item.get("track_count") or 0)
+            except (TypeError, ValueError):
+                count = 0
+            return {
+                "kind": "album",
+                "browse_id": key,
+                "title": (item.get("title") or "Album").strip(),
+                "track_count": count,
+                "added_at": _now_iso(),
+            }
+        return None
+
+    @staticmethod
+    def _item_key(item):
+        return item.get("video_id") if item.get("kind") == "song" else item.get("browse_id")
+
+    def add_item(self, pid, item):
+        pl = self.get(pid)
+        if not pl:
+            return "not_found"
+        if not isinstance(item, dict):
+            return "invalid"
+        norm = self._normalize_item(item)
+        if norm is None:
+            return "invalid"
+        key = self._item_key(norm)
+        for existing in pl["items"]:
+            if existing.get("kind") == norm["kind"] and self._item_key(existing) == key:
+                return "duplicate"
+        pl["items"].append(norm)
+        self.save()
+        return "added"
+
+    def remove_item(self, pid, index):
+        pl = self.get(pid)
+        if not pl or not isinstance(index, int) or index < 0 or index >= len(pl["items"]):
+            return False
+        del pl["items"][index]
+        self.save()
+        return True
+
+    def move_item(self, pid, index, delta):
+        pl = self.get(pid)
+        if not pl or not isinstance(index, int) or not isinstance(delta, int):
+            return False
+        target = index + delta
+        if index < 0 or index >= len(pl["items"]) or target < 0 or target >= len(pl["items"]):
+            return False
+        pl["items"][index], pl["items"][target] = pl["items"][target], pl["items"][index]
+        self.save()
+        return True
+
 
 class UpdateCheckerThread(QThread):
     update_found = pyqtSignal(str, str, str)  # version, notes, download_url
@@ -267,6 +563,7 @@ class WorkerSignals(QObject):
     all_finished = pyqtSignal(str, bool)
     search_finished = pyqtSignal(list)
     playlist_ready = pyqtSignal(list, str)
+    user_playlist_ready = pyqtSignal(list, str)
     play_failed = pyqtSignal(str)
     play_ready = pyqtSignal(str)
 
@@ -514,12 +811,788 @@ class CustomPlayerDialog(QDialog):
         self.cleanup_temp_file()
         super().closeEvent(event)
 
+def terminate_processes_by_path(target_path):
+    """Akhiri semua proses yang executable-nya persis target_path (Windows)."""
+    if os.name != "nt":
+        return []
+    import ctypes
+    from ctypes import wintypes
+    kernel32 = ctypes.windll.kernel32
+    psapi = ctypes.windll.psapi
+    psapi.EnumProcesses.argtypes = [ctypes.POINTER(wintypes.DWORD), wintypes.DWORD,
+                                    ctypes.POINTER(wintypes.DWORD)]
+    kernel32.OpenProcess.restype = wintypes.HANDLE
+    kernel32.QueryFullProcessImageNameW.argtypes = [
+        wintypes.HANDLE, wintypes.DWORD, wintypes.LPWSTR, ctypes.POINTER(wintypes.DWORD)]
+    kernel32.QueryFullProcessImageNameW.restype = wintypes.BOOL
+    kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+    target = os.path.normcase(os.path.abspath(target_path))
+    arr = (wintypes.DWORD * 4096)()
+    needed = wintypes.DWORD()
+    if not psapi.EnumProcesses(arr, ctypes.sizeof(arr), ctypes.byref(needed)):
+        return []
+    count = needed.value // ctypes.sizeof(wintypes.DWORD)
+    own_pid = os.getpid()
+    killed = []
+    for index in range(count):
+        pid = arr[index]
+        if not pid or pid == own_pid:
+            continue
+        handle = kernel32.OpenProcess(0x1000 | 0x0001, False, pid)
+        if not handle:
+            continue
+        try:
+            buffer = ctypes.create_unicode_buffer(32768)
+            size = wintypes.DWORD(len(buffer))
+            if kernel32.QueryFullProcessImageNameW(handle, 0, buffer, ctypes.byref(size)):
+                if os.path.normcase(buffer.value) == target:
+                    if kernel32.TerminateProcess(handle, 1):
+                        killed.append(pid)
+        finally:
+            kernel32.CloseHandle(handle)
+    return killed
+
+
+_NVDA_DLL = None
+_NVDA_CHECKED = False
+
+
+def _load_nvda_dll():
+    """Muat nvdaControllerClient64.dll yang sudah dibundel bersama mpv."""
+    global _NVDA_DLL, _NVDA_CHECKED
+    if _NVDA_CHECKED:
+        return _NVDA_DLL
+    _NVDA_CHECKED = True
+    if not hasattr(ctypes, "WinDLL"):
+        return None
+    bases = []
+    meipass = getattr(sys, "_MEIPASS", None)
+    if meipass:
+        bases.append(meipass)
+    bases.append(os.path.dirname(os.path.abspath(__file__)))
+    bases.append(os.path.dirname(os.path.abspath(sys.executable)))
+    tried = set()
+    for base in bases:
+        candidate = os.path.join(base, "tools", "mpv", "nvdaControllerClient64.dll")
+        if candidate in tried:
+            continue
+        tried.add(candidate)
+        if os.path.exists(candidate):
+            try:
+                _NVDA_DLL = ctypes.WinDLL(candidate)
+                return _NVDA_DLL
+            except OSError:
+                continue
+    return None
+
+
+def speak(text):
+    """Ucapkan teks lewat NVDA langsung; diam saja kalau NVDA tidak tersedia."""
+    if not text:
+        return False
+    dll = _load_nvda_dll()
+    if dll is None:
+        return False
+    try:
+        if dll.nvdaController_testIfRunning() != 0:
+            return False
+        dll.nvdaController_speakText.argtypes = [ctypes.c_wchar_p]
+        dll.nvdaController_speakText.restype = ctypes.c_long
+        return dll.nvdaController_speakText(str(text)) == 0
+    except Exception:
+        return False
+
+
+def playlist_error_message(tr, exc):
+    code = str(exc)
+    if code == "duplicate":
+        return tr("playlist_name_duplicate")
+    if code == "toolong":
+        return tr("playlist_name_toolong")
+    return tr("playlist_name_empty")
+
+
+class PlaylistPickerDialog(QDialog):
+    """Pilih playlist tujuan atau buat playlist baru."""
+
+    def __init__(self, store, tr, speak_fn=None, parent=None):
+        super().__init__(parent)
+        self.store = store
+        self._tr = tr
+        self._speak = speak_fn or (lambda text: None)
+        self.setWindowTitle(tr("playlist_picker_title"))
+        self.resize(460, 360)
+
+        layout = QVBoxLayout(self)
+        self.label = QLabel(tr("playlist_picker_label"))
+        layout.addWidget(self.label)
+
+        self.list = QListWidget()
+        self.list.setAccessibleName(tr("playlist_picker_label"))
+        self.list.itemActivated.connect(lambda _item: self._on_add())
+        self.list.itemSelectionChanged.connect(self._update_buttons)
+        layout.addWidget(self.list)
+
+        self.hint = QLabel("")
+        self.hint.setWordWrap(True)
+        layout.addWidget(self.hint)
+
+        buttons = QHBoxLayout()
+        self.new_button = QPushButton(tr("playlist_new_btn"))
+        self.new_button.clicked.connect(self._on_new)
+        self.add_button = QPushButton(tr("playlist_add_ok"))
+        self.add_button.setObjectName("primaryButton")
+        self.add_button.setMinimumHeight(36)
+        self.add_button.setDefault(True)
+        self.add_button.clicked.connect(self._on_add)
+        self.cancel_button = QPushButton(tr("playlist_cancel"))
+        self.cancel_button.clicked.connect(self.reject)
+        buttons.addWidget(self.new_button)
+        buttons.addStretch(1)
+        buttons.addWidget(self.cancel_button)
+        buttons.addWidget(self.add_button)
+        layout.addLayout(buttons)
+
+        QWidget.setTabOrder(self.list, self.new_button)
+        QWidget.setTabOrder(self.new_button, self.add_button)
+        QWidget.setTabOrder(self.add_button, self.cancel_button)
+
+        self.refresh()
+
+    def refresh(self, select_pid=None):
+        self.list.clear()
+        playlists = self.store.list_playlists()
+        for pl in playlists:
+            item = QListWidgetItem(f"{pl['name']} ({self._tr('playlist_count', len(pl['items']))})")
+            item.setData(Qt.ItemDataRole.UserRole, pl["id"])
+            self.list.addItem(item)
+            if select_pid and pl["id"] == select_pid:
+                self.list.setCurrentItem(item)
+        self.list.setEnabled(bool(playlists))
+        if not playlists:
+            self.hint.setText(self._tr("playlist_store_empty"))
+        else:
+            self.hint.setText("")
+            if self.list.currentRow() < 0:
+                self.list.setCurrentRow(0)
+        self._update_buttons()
+
+    def _update_buttons(self):
+        self.add_button.setEnabled(self.list.isEnabled() and self.list.currentItem() is not None)
+
+    def selected_playlist(self):
+        item = self.list.currentItem()
+        if item is None:
+            return None
+        return self.store.get(item.data(Qt.ItemDataRole.UserRole))
+
+    def _on_new(self):
+        name, ok = QInputDialog.getText(
+            self, self._tr("playlist_new_title"), self._tr("playlist_name_label")
+        )
+        if not ok:
+            return
+        try:
+            created = self.store.create(name)
+        except ValueError as exc:
+            message = playlist_error_message(self._tr, exc)
+            QMessageBox.warning(self, self._tr("playlist_new_title"), message)
+            self._speak(message)
+            return
+        except OSError as exc:
+            message = self._tr("playlist_save_failed", exc)
+            QMessageBox.warning(self, self._tr("playlist_new_title"), message)
+            self._speak(message)
+            return
+        self.refresh(select_pid=created["id"])
+        message = self._tr("playlist_created", created["name"])
+        self.hint.setText(message)
+        self._speak(message)
+
+    def _on_add(self):
+        if self.selected_playlist() is not None:
+            self.accept()
+
+
+class PlaylistManagerDialog(QDialog):
+    """Kelola playlist: daftar, isi, urutan, putar, ganti nama, hapus."""
+
+    def __init__(self, store, tr, speak_fn=None, play_callback=None, parent=None):
+        super().__init__(parent)
+        self.store = store
+        self._tr = tr
+        self._speak = speak_fn or (lambda text: None)
+        self.play_callback = play_callback or (lambda items, name: None)
+        self.setWindowTitle(tr("playlist_manager_title"))
+        self.resize(780, 520)
+
+        layout = QVBoxLayout(self)
+        columns = QHBoxLayout()
+
+        left = QVBoxLayout()
+        left.addWidget(QLabel(tr("playlist_list_label")))
+        self.playlists = QListWidget()
+        self.playlists.setAccessibleName(tr("playlist_list_label"))
+        self.playlists.setObjectName("playlistList")
+        self.playlists.currentItemChanged.connect(lambda *_: self.refresh_items())
+        self.playlists.itemActivated.connect(lambda _item: self.items.setFocus())
+        left.addWidget(self.playlists)
+        columns.addLayout(left)
+
+        right = QVBoxLayout()
+        right.addWidget(QLabel(tr("playlist_items_label")))
+        self.items = QListWidget()
+        self.items.setAccessibleName(tr("playlist_items_label"))
+        self.items.currentRowChanged.connect(lambda *_: self._update_buttons())
+        self.items.itemActivated.connect(lambda _item: self._play_single())
+        right.addWidget(self.items)
+        columns.addLayout(right)
+
+        layout.addLayout(columns)
+        self.status = QLabel("")
+        self.status.setWordWrap(True)
+        layout.addWidget(self.status)
+
+        primary_row = QHBoxLayout()
+        primary_row.setSpacing(8)
+        self.single_button = QPushButton(tr("playlist_play_single"))
+        self.single_button.setObjectName("primaryButton")
+        self.single_button.setMinimumHeight(36)
+        self.single_button.setShortcut("Ctrl+Return")
+        self.single_button.clicked.connect(self._play_single)
+        primary_row.addWidget(self.single_button)
+        self.play_button = QPushButton(tr("playlist_play_all"))
+        self.play_button.setMinimumHeight(36)
+        self.play_button.setAutoDefault(False)
+        self.play_button.clicked.connect(self._play_all)
+        primary_row.addWidget(self.play_button)
+        self.new_button = QPushButton(tr("playlist_new_btn"))
+        self.new_button.setMinimumHeight(36)
+        self.new_button.setAutoDefault(False)
+        self.new_button.clicked.connect(self._create_playlist)
+        primary_row.addWidget(self.new_button)
+        self.close_button = QPushButton(tr("playlist_close"))
+        self.close_button.setMinimumHeight(36)
+        self.close_button.setAutoDefault(False)
+        self.close_button.clicked.connect(self.reject)
+        primary_row.addStretch(1)
+        primary_row.addWidget(self.close_button)
+        self.single_button.setDefault(True)
+        layout.addLayout(primary_row)
+
+        edit_row = QHBoxLayout()
+        edit_row.setSpacing(8)
+        self.up_button = QPushButton(tr("playlist_move_up"))
+        self.up_button.setShortcut("Alt+Up")
+        self.up_button.clicked.connect(lambda: self._move(-1))
+        self.down_button = QPushButton(tr("playlist_move_down"))
+        self.down_button.setShortcut("Alt+Down")
+        self.down_button.clicked.connect(lambda: self._move(1))
+        self.remove_button = QPushButton(tr("playlist_remove_item"))
+        self.remove_button.setObjectName("dangerButton")
+        self.remove_button.clicked.connect(self._remove_item)
+        self.rename_button = QPushButton(tr("playlist_rename_btn"))
+        self.rename_button.clicked.connect(self._rename)
+        self.delete_button = QPushButton(tr("playlist_delete_btn"))
+        self.delete_button.setObjectName("dangerButton")
+        self.delete_button.clicked.connect(self._delete)
+        for button in (self.up_button, self.down_button, self.remove_button):
+            edit_row.addWidget(button)
+        separator = QFrame()
+        separator.setObjectName("separator")
+        separator.setFrameShape(QFrame.Shape.VLine)
+        edit_row.addWidget(separator)
+        for button in (self.rename_button, self.delete_button):
+            edit_row.addWidget(button)
+        edit_row.addStretch(1)
+        layout.addLayout(edit_row)
+
+        QWidget.setTabOrder(self.playlists, self.items)
+        QWidget.setTabOrder(self.items, self.single_button)
+        QWidget.setTabOrder(self.single_button, self.play_button)
+        QWidget.setTabOrder(self.play_button, self.new_button)
+        QWidget.setTabOrder(self.new_button, self.up_button)
+        QWidget.setTabOrder(self.up_button, self.down_button)
+
+        self.refresh_playlists()
+
+    # ---------- daftar playlist ----------
+    def refresh_playlists(self, select_pid=None):
+        current = select_pid or self.current_playlist_id()
+        self.playlists.clear()
+        for pl in self.store.list_playlists():
+            item = QListWidgetItem(f"{pl['name']} ({self._tr('playlist_count', len(pl['items']))})")
+            item.setData(Qt.ItemDataRole.UserRole, pl["id"])
+            self.playlists.addItem(item)
+            if current and pl["id"] == current:
+                self.playlists.setCurrentItem(item)
+        if self.playlists.currentRow() < 0 and self.playlists.count() > 0:
+            self.playlists.setCurrentRow(0)
+        self.refresh_items()
+        self._update_buttons()
+
+    def current_playlist_id(self):
+        item = self.playlists.currentItem()
+        return item.data(Qt.ItemDataRole.UserRole) if item is not None else None
+
+    def current_playlist(self):
+        pid = self.current_playlist_id()
+        return self.store.get(pid) if pid else None
+
+    # ---------- isi playlist ----------
+    def refresh_items(self, select_row=None):
+        if not hasattr(self, "items"):
+            return
+        playlist = self.current_playlist()
+        self.items.clear()
+        if playlist is None:
+            self.status.setText(self._tr("playlist_store_empty"))
+            self._update_buttons()
+            return
+        for index, entry in enumerate(playlist["items"]):
+            if entry.get("kind") == "album":
+                track_count = entry.get("track_count") or 0
+                if track_count:
+                    label = self._tr("playlist_album_item", entry.get("title", "Album"), track_count)
+                else:
+                    label = self._tr("playlist_album_item_unknown", entry.get("title", "Album"))
+            else:
+                label = entry.get("title") or entry.get("video_id", "")
+            self.items.addItem(f"{index + 1}. {label}")
+        if select_row is not None and self.items.count() > 0:
+            row = max(0, min(select_row, self.items.count() - 1))
+            self.items.setCurrentRow(row)
+        elif self.items.count() > 0 and self.items.currentRow() < 0:
+            self.items.setCurrentRow(0)
+        if not playlist["items"]:
+            self.status.setText(self._tr("playlist_empty_items"))
+        else:
+            self.status.setText(self._tr("playlist_count_in", playlist["name"],
+                                         len(playlist["items"])))
+        self._update_buttons()
+
+    def _update_buttons(self):
+        if not hasattr(self, "play_button"):
+            return
+        playlist = self.current_playlist()
+        has_playlist = playlist is not None
+        has_items = bool(playlist and playlist["items"])
+        row = self.items.currentRow()
+        self.play_button.setEnabled(has_items)
+        self.single_button.setEnabled(has_items and row >= 0)
+        self.up_button.setEnabled(has_items and row > 0)
+        self.down_button.setEnabled(has_items and 0 <= row < self.items.count() - 1)
+        self.remove_button.setEnabled(has_items and row >= 0)
+        self.rename_button.setEnabled(has_playlist)
+        self.delete_button.setEnabled(has_playlist)
+
+    # ---------- aksi ----------
+    def _create_playlist(self):
+        name, ok = QInputDialog.getText(
+            self, self._tr("playlist_new_title"), self._tr("playlist_name_label"))
+        if not ok:
+            return
+        try:
+            created = self.store.create(name)
+        except ValueError as exc:
+            message = playlist_error_message(self._tr, exc)
+            QMessageBox.warning(self, self._tr("playlist_manager_title"), message)
+            self._speak(message)
+            return
+        except OSError as exc:
+            self._report_save_error(exc)
+            return
+        self.refresh_playlists(select_pid=created["id"])
+        message = self._tr("playlist_created", created["name"])
+        self.status.setText(message)
+        self._speak(message)
+
+    def _report_save_error(self, exc):
+        message = self._tr("playlist_save_failed", exc)
+        self.status.setText(message)
+        self._speak(message)
+
+    def _play_all(self):
+        self._play_from(0)
+
+    def _play_single(self):
+        playlist = self.current_playlist()
+        row = self.items.currentRow()
+        if not playlist or not playlist["items"] or row < 0:
+            message = self._tr("playlist_empty_items")
+            self.status.setText(message)
+            self._speak(message)
+            return
+        self.play_callback([playlist["items"][row]], playlist["name"])
+
+    def _play_from(self, row):
+        playlist = self.current_playlist()
+        if not playlist or not playlist["items"]:
+            message = self._tr("playlist_empty_items")
+            self.status.setText(message)
+            self._speak(message)
+            return
+        entries = playlist["items"][max(0, row):]
+        self.play_callback(list(entries), playlist["name"])
+
+    def _move(self, delta):
+        playlist = self.current_playlist()
+        row = self.items.currentRow()
+        if not playlist or row < 0:
+            return
+        new_row = row + delta
+        try:
+            moved = self.store.move_item(playlist["id"], row, delta)
+        except OSError as exc:
+            self._report_save_error(exc)
+            return
+        if not moved:
+            return
+        self.refresh_items(select_row=new_row)
+        message = self._tr("playlist_item_moved", new_row + 1, len(playlist["items"]))
+        self.status.setText(message)
+        self._speak(message)
+
+    def _remove_item(self):
+        playlist = self.current_playlist()
+        row = self.items.currentRow()
+        if not playlist or row < 0:
+            return
+        try:
+            removed = self.store.remove_item(playlist["id"], row)
+        except OSError as exc:
+            self._report_save_error(exc)
+            return
+        if not removed:
+            return
+        self.refresh_playlists(select_pid=playlist["id"])
+        self.refresh_items(select_row=row)
+        if playlist["items"]:
+            message = self._tr("playlist_item_removed", len(playlist["items"]))
+        else:
+            message = self._tr("playlist_empty_items")
+        self.status.setText(message)
+        self._speak(message)
+
+    def _rename(self):
+        playlist = self.current_playlist()
+        if not playlist:
+            return
+        name, ok = QInputDialog.getText(
+            self, self._tr("playlist_rename_btn"), self._tr("playlist_name_label"), text=playlist["name"]
+        )
+        if not ok:
+            return
+        try:
+            renamed = self.store.rename(playlist["id"], name)
+        except ValueError as exc:
+            message = playlist_error_message(self._tr, exc)
+            QMessageBox.warning(self, self._tr("playlist_manager_title"), message)
+            self._speak(message)
+            return
+        except OSError as exc:
+            self._report_save_error(exc)
+            return
+        if not renamed:
+            return
+        self.refresh_playlists(select_pid=playlist["id"])
+        self.refresh_items()
+        message = self._tr("playlist_renamed", playlist["name"])
+        self.status.setText(message)
+        self._speak(message)
+
+    def _delete(self):
+        playlist = self.current_playlist()
+        if not playlist:
+            return
+        answer = QMessageBox.question(
+            self, self._tr("playlist_manager_title"),
+            self._tr("playlist_delete_confirm", playlist["name"], len(playlist["items"])),
+        )
+        if answer != QMessageBox.StandardButton.Yes:
+            return
+        name = playlist["name"]
+        try:
+            deleted = self.store.delete(playlist["id"])
+        except OSError as exc:
+            self._report_save_error(exc)
+            return
+        if not deleted:
+            return
+        self.refresh_playlists()
+        message = self._tr("playlist_deleted", name)
+        self.status.setText(message)
+        self._speak(message)
+
+
+THEME_COLORS = {
+    "Terang": {
+        "bg": "#F4F6F9", "surface": "#FFFFFF", "surface2": "#EEF1F5",
+        "text": "#1B2430", "muted": "#5F6B7A", "border": "#D9DEE7",
+        "hover": "#EDF2FB", "accent": "#2563EB", "accent_hover": "#1D4ED8",
+        "accent_pressed": "#1E40AF", "accent_muted": "#93B4F5",
+        "on_accent": "#FFFFFF", "disabled": "#A7B0BD", "accent_text": "#1D4ED8", "danger": "#DC2626",
+        "dark_button": "#111827", "dark_button_hover": "#1F2937",
+        "focus_ring": "#1E40AF", "scroll": "#C3CAD6",
+    },
+    "Gelap": {
+        "bg": "#1E2126", "surface": "#262A31", "surface2": "#2E333B",
+        "text": "#ECEEF2", "muted": "#A5AEBA", "border": "#3A4049",
+        "hover": "#303640", "accent": "#3B82F6", "accent_hover": "#2F6FDB",
+        "accent_pressed": "#265FC0", "accent_muted": "#2C4E80",
+        "on_accent": "#FFFFFF", "disabled": "#6E7783", "accent_text": "#7FB2FF", "danger": "#F87171",
+        "dark_button": "#0F1115", "dark_button_hover": "#191D24",
+        "focus_ring": "#93C5FD", "scroll": "#4A525E",
+    },
+    "Biru Malam": {
+        "bg": "#0E141D", "surface": "#151E2A", "surface2": "#1B2634",
+        "text": "#D6E0EC", "muted": "#8FA0B5", "border": "#263243",
+        "hover": "#1C2838", "accent": "#3C96FF", "accent_hover": "#2C82E8",
+        "accent_pressed": "#2470C9", "accent_muted": "#2A4E77",
+        "on_accent": "#FFFFFF", "disabled": "#5F6E80", "accent_text": "#8CC4FF", "danger": "#F87171",
+        "dark_button": "#0A1017", "dark_button_hover": "#121B26",
+        "focus_ring": "#9CC8FF", "scroll": "#33445A",
+    },
+    "Matrix": {
+        "bg": "#000000", "surface": "#08120A", "surface2": "#0C1A0E",
+        "text": "#B9FFCB", "muted": "#57A96B", "border": "#14361B",
+        "hover": "#0F2414", "accent": "#22C55E", "accent_hover": "#1AA34B",
+        "accent_pressed": "#15803D", "accent_muted": "#1C5230",
+        "on_accent": "#04150A", "disabled": "#3F6B4A", "accent_text": "#86EFAC", "danger": "#F87171",
+        "dark_button": "#050A06", "dark_button_hover": "#0C1A0F",
+        "focus_ring": "#86EFAC", "scroll": "#1E4A2A",
+    },
+}
+
+_QSS_TEMPLATE = """
+QWidget#mainWindow, QDialog {
+    background-color: %(bg)s;
+    color: %(text)s;
+}
+QLabel {
+    color: %(text)s;
+    background: transparent;
+}
+QLabel#titleLabel {
+    font-size: 20pt;
+    font-weight: 600;
+    color: %(text)s;
+}
+QLabel#subtitleLabel {
+    font-size: 9.5pt;
+    color: %(muted)s;
+}
+QLabel#hintLabel {
+    font-size: 9.5pt;
+    color: %(muted)s;
+}
+QLabel#statusLabel {
+    font-size: 9.5pt;
+    color: %(muted)s;
+}
+QLineEdit {
+    background-color: %(surface)s;
+    border: 1px solid %(border)s;
+    border-radius: 9px;
+    padding: 8px 12px;
+    color: %(text)s;
+    selection-background-color: %(accent)s;
+    selection-color: %(on_accent)s;
+}
+QLineEdit:focus {
+    border: 2px solid %(accent)s;
+    padding: 7px 11px;
+}
+QPushButton {
+    background-color: %(surface)s;
+    border: 1px solid %(border)s;
+    border-radius: 9px;
+    padding: 8px 18px;
+    color: %(text)s;
+    font-weight: 500;
+}
+QPushButton:hover {
+    border-color: %(accent)s;
+}
+QPushButton:pressed {
+    background-color: %(surface2)s;
+}
+QPushButton:focus {
+    border: 2px solid %(accent)s;
+    padding: 7px 17px;
+}
+QPushButton:disabled {
+    color: %(disabled)s;
+    background-color: %(surface2)s;
+    border-color: %(border)s;
+}
+QPushButton#primaryButton {
+    background-color: %(accent)s;
+    border: 1px solid %(accent)s;
+    color: %(on_accent)s;
+    font-weight: 600;
+}
+QPushButton#primaryButton:hover {
+    background-color: %(accent_hover)s;
+    border-color: %(accent_hover)s;
+}
+QPushButton#primaryButton:pressed {
+    background-color: %(accent_pressed)s;
+}
+QPushButton#primaryButton:focus {
+    border: 2px solid %(focus_ring)s;
+}
+QPushButton#primaryButton:disabled {
+    background-color: %(surface2)s;
+    border-color: %(border)s;
+    color: %(disabled)s;
+}
+QPushButton#downloadButton {
+    background-color: %(surface)s;
+    border: 2px solid %(accent_text)s;
+    color: %(accent_text)s;
+    font-weight: 600;
+}
+QPushButton#downloadButton:hover {
+    background-color: %(hover)s;
+    border-color: %(accent_text)s;
+    color: %(accent_text)s;
+}
+QPushButton#downloadButton:focus {
+    border: 2px solid %(focus_ring)s;
+}
+QFrame#separator {
+    background-color: %(border)s;
+    max-width: 1px;
+    min-width: 1px;
+    margin: 2px 0px;
+}
+QPushButton#linkButton {
+    background-color: transparent;
+    border: none;
+    color: %(accent_text)s;
+    font-weight: 600;
+    padding: 6px 10px;
+}
+QPushButton#linkButton:hover {
+    background-color: %(hover)s;
+    border-radius: 8px;
+}
+QPushButton#linkButton:pressed {
+    background-color: %(surface2)s;
+    border-radius: 8px;
+}
+QPushButton#linkButton:focus {
+    border: 2px solid %(accent_text)s;
+    border-radius: 8px;
+    padding: 4px 8px;
+}
+QPushButton#linkButton:disabled {
+    background-color: transparent;
+    color: %(disabled)s;
+}
+QListWidget {
+    background-color: %(surface)s;
+    border: 1px solid %(border)s;
+    border-radius: 12px;
+    padding: 4px;
+    outline: none;
+}
+QListWidget::item {
+    padding: 4px 8px;
+    border-radius: 8px;
+    margin: 1px 2px;
+}
+QListWidget::item:hover {
+    background-color: %(hover)s;
+}
+QListWidget::item:selected {
+    background-color: %(accent)s;
+    color: %(on_accent)s;
+}
+QProgressBar {
+    background-color: %(surface2)s;
+    border: 1px solid %(border)s;
+    border-radius: 7px;
+    min-height: 10px;
+    max-height: 10px;
+    text-align: center;
+    color: %(text)s;
+}
+QProgressBar::chunk {
+    background-color: %(accent)s;
+    border-radius: 6px;
+}
+QPushButton#dangerButton {
+    color: %(danger)s;
+    border-color: %(danger)s;
+}
+QPushButton#dangerButton:hover {
+    background-color: %(surface2)s;
+    border-color: %(danger)s;
+}
+QPushButton#dangerButton:focus {
+    border: 2px solid %(danger)s;
+}
+QListWidget#playlistList::item:selected {
+    background-color: %(accent_muted)s;
+    color: %(text)s;
+}
+QMenu {
+    background-color: %(surface)s;
+    border: 1px solid %(border)s;
+    border-radius: 10px;
+    padding: 6px;
+}
+QMenu::item {
+    padding: 7px 26px 7px 14px;
+    border-radius: 6px;
+    color: %(text)s;
+}
+QMenu::item:selected {
+    background-color: %(accent)s;
+    color: %(on_accent)s;
+}
+QMenu::separator {
+    height: 1px;
+    background-color: %(border)s;
+    margin: 6px 8px;
+}
+QScrollBar:vertical {
+    background: transparent;
+    width: 10px;
+    margin: 4px;
+}
+QScrollBar::handle:vertical {
+    background-color: %(scroll)s;
+    border-radius: 5px;
+    min-height: 30px;
+}
+QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical {
+    height: 0px;
+}
+QToolTip {
+    background-color: %(surface)s;
+    color: %(text)s;
+    border: 1px solid %(border)s;
+    padding: 6px;
+}
+"""
+
+
+def build_stylesheet(theme_name):
+    colors = THEME_COLORS.get(theme_name, THEME_COLORS["Terang"])
+    return _QSS_TEMPLATE % colors
+
+
 class VidDownloaderApp(QWidget):
     LANG = {
         "id": {
             "title": "Vid Downloader",
+            "subtitle": "Cari, putar, dan unduh dari YouTube. Playlist tersimpan otomatis.",
+            "search_placeholder": "Tempel link atau ketik judul lagu, album, atau artis...",
             "search_hint": "Masukkan Judul Video/Lagu atau Link, lalu tekan Enter:",
-            "search_hint_single": "Masukkan Judul Video/Lagu atau Link, lalu tekan Enter [Mode: Single]:",
+            "search_hint_single": "Masukkan Judul Video/Lagu atau Link, lalu tekan Enter [Mode: Lagu Tunggal]:",
             "search_hint_album": "Masukkan Judul Album Artis, lalu tekan Enter [Mode: ALBUM]:",
             "menu_search_mode": "Mode Pencarian",
             "mode_single": "Lagu / Video Tunggal (Single)",
@@ -528,8 +1601,8 @@ class VidDownloaderApp(QWidget):
             "search_btn": "Cari / Tampilkan",
             "search_searching": "Mencari...",
             "status_found": "Ditemukan {} hasil.",
-            "download_btn": "Unduh ({} - {})",
-            "download_btn_pitch": "Unduh ({} - {} [Nada: {}])",
+            "download_btn": "Unduh {} - {}",
+            "download_btn_pitch": "Unduh {} - {} [Nada: {}]",
             "play_btn": "Putar",
             "play_album_btn": "Putar Album",
             "play_selection_btn": "Putar Pilihan",
@@ -562,10 +1635,58 @@ class VidDownloaderApp(QWidget):
             "update_available_title": "Pembaruan Tersedia",
             "update_available_msg": "Pembaruan Vid Downloader v{} telah tersedia!\nVersi Anda saat ini: v{}\n\nCatatan Rilis:\n{}\n\nApakah Anda ingin mengunduh dan memperbarui sekarang?",
             "no_update_title": "Versi Terbaru",
-            "no_update_msg": "Anda sudah menggunakan versi terbaru Vid Downloader (v{})."
+            "no_update_msg": "Anda sudah menggunakan versi terbaru Vid Downloader (v{}).",
+            "playlist_add_btn": "Tambah ke Playlist",
+            "playlist_my_btn": "Playlist Saya",
+            "menu_add_playlist": "Tambah ke Playlist...",
+            "playlist_picker_title": "Tambah ke Playlist",
+            "playlist_picker_label": "Pilih playlist tujuan, lalu pilih Tambah:",
+            "playlist_new_btn": "Playlist Baru...",
+            "playlist_new_title": "Playlist Baru",
+            "playlist_name_label": "Nama playlist:",
+            "playlist_add_ok": "Tambah",
+            "playlist_cancel": "Batal",
+            "playlist_store_empty": "Belum ada playlist. Pilih Playlist Baru untuk membuatnya.",
+            "playlist_added": "{} item ditambahkan ke {}.",
+            "playlist_added_one": "1 item ditambahkan ke {}.",
+            "playlist_duplicates": "{} item dilewati karena sudah ada di {}.",
+            "playlist_nothing_added": "Tidak ada item baru untuk ditambahkan.",
+            "playlist_select_first": "Pilih lagu atau album dulu.",
+            "playlist_manager_title": "Playlist Saya",
+            "playlist_list_label": "Daftar playlist:",
+            "playlist_items_label": "Isi playlist:",
+            "playlist_play_all": "Putar Semua",
+            "playlist_play_single": "Putar Ini Saja",
+            "playlist_remove_item": "Hapus Item",
+            "playlist_move_up": "Naik",
+            "playlist_move_down": "Turun",
+            "playlist_rename_btn": "Ganti Nama Playlist...",
+            "playlist_delete_btn": "Hapus Playlist",
+            "playlist_close": "Tutup",
+            "playlist_delete_confirm": "Hapus playlist {} beserta {} item di dalamnya?",
+            "playlist_deleted": "Playlist {} dihapus.",
+            "playlist_renamed": "Playlist diganti nama menjadi {}.",
+            "playlist_name_empty": "Nama playlist tidak boleh kosong.",
+            "playlist_name_duplicate": "Nama playlist sudah dipakai.",
+            "playlist_name_toolong": "Nama playlist maksimal 60 karakter.",
+            "playlist_empty_items": "Playlist ini masih kosong.",
+            "playlist_loading": "Memuat isi playlist...",
+            "playing_playlist": "Memutar playlist: {}",
+            "playlist_item_moved": "Dipindah ke posisi {} dari {}.",
+            "playlist_item_removed": "Item dihapus. Sisa {} item.",
+            "playlist_count": "{} item",
+            "playlist_album_item": "Album: {} ({} lagu)",
+            "playlist_play_failed": "Gagal memutar playlist: {}",
+            "playlist_created": "Playlist {} dibuat.",
+            "playlist_count_in": "{}: {} item",
+            "playlist_album_item_unknown": "Album: {}",
+            "play_failed": "Gagal memutar: {}",
+            "playlist_save_failed": "Gagal menyimpan playlist: {}"
         },
         "en": {
             "title": "Vid Downloader",
+            "subtitle": "Search, play, and download from YouTube. Playlists save automatically.",
+            "search_placeholder": "Paste a link or type a song, album, or artist...",
             "search_hint": "Enter Video/Song Title or Link, then press Enter:",
             "search_hint_single": "Enter Video/Song Title or Link, then press Enter [Mode: Single]:",
             "search_hint_album": "Enter Album Title or Artist, then press Enter [Mode: ALBUM]:",
@@ -576,8 +1697,8 @@ class VidDownloaderApp(QWidget):
             "search_btn": "Search / View",
             "search_searching": "Searching...",
             "status_found": "Found {} results.",
-            "download_btn": "Download ({} - {})",
-            "download_btn_pitch": "Download ({} - {} [Pitch: {}])",
+            "download_btn": "Download {} - {}",
+            "download_btn_pitch": "Download {} - {} [Pitch: {}]",
             "play_btn": "Play",
             "play_album_btn": "Play Album",
             "play_selection_btn": "Play Selection",
@@ -610,7 +1731,53 @@ class VidDownloaderApp(QWidget):
             "update_available_title": "Update Available",
             "update_available_msg": "Vid Downloader v{} is available!\nYour current version: v{}\n\nRelease Notes:\n{}\n\nDo you want to download and update now?",
             "no_update_title": "Latest Version",
-            "no_update_msg": "You are already using the latest version of Vid Downloader (v{})."
+            "no_update_msg": "You are already using the latest version of Vid Downloader (v{}).",
+            "playlist_add_btn": "Add to Playlist",
+            "playlist_my_btn": "My Playlists",
+            "menu_add_playlist": "Add to Playlist...",
+            "playlist_picker_title": "Add to Playlist",
+            "playlist_picker_label": "Choose a playlist, then select Add:",
+            "playlist_new_btn": "New Playlist...",
+            "playlist_new_title": "New Playlist",
+            "playlist_name_label": "Playlist name:",
+            "playlist_add_ok": "Add",
+            "playlist_cancel": "Cancel",
+            "playlist_store_empty": "No playlists yet. Choose New Playlist to create one.",
+            "playlist_added": "{} items added to {}.",
+            "playlist_added_one": "1 item added to {}.",
+            "playlist_duplicates": "{} items skipped because they already exist in {}.",
+            "playlist_nothing_added": "No new items to add.",
+            "playlist_select_first": "Select a song or album first.",
+            "playlist_manager_title": "My Playlists",
+            "playlist_list_label": "Playlists:",
+            "playlist_items_label": "Playlist contents:",
+            "playlist_play_all": "Play All",
+            "playlist_play_single": "Play This Only",
+            "playlist_remove_item": "Remove Item",
+            "playlist_move_up": "Move Up",
+            "playlist_move_down": "Move Down",
+            "playlist_rename_btn": "Rename Playlist...",
+            "playlist_delete_btn": "Delete Playlist",
+            "playlist_close": "Close",
+            "playlist_delete_confirm": "Delete playlist {} with {} items?",
+            "playlist_deleted": "Playlist {} deleted.",
+            "playlist_renamed": "Playlist renamed to {}.",
+            "playlist_name_empty": "Playlist name cannot be empty.",
+            "playlist_name_duplicate": "That playlist name is already used.",
+            "playlist_name_toolong": "Playlist name is limited to 60 characters.",
+            "playlist_empty_items": "This playlist is still empty.",
+            "playlist_loading": "Loading playlist...",
+            "playing_playlist": "Playing playlist: {}",
+            "playlist_item_moved": "Moved to position {} of {}.",
+            "playlist_item_removed": "Item removed. {} items left.",
+            "playlist_count": "{} items",
+            "playlist_album_item": "Album: {} ({} tracks)",
+            "playlist_play_failed": "Could not play playlist: {}",
+            "playlist_created": "Playlist {} created.",
+            "playlist_count_in": "{}: {} items",
+            "playlist_album_item_unknown": "Album: {}",
+            "play_failed": "Could not play: {}",
+            "playlist_save_failed": "Could not save playlist: {}"
         }
     }
 
@@ -649,7 +1816,8 @@ class VidDownloaderApp(QWidget):
         self.current_download_info = {}
             
         self.setWindowTitle(self.tr("title"))
-        self.resize(650, 550)
+        self.resize(980, 700)
+        self.setMinimumSize(780, 560)
         
         self.signals = WorkerSignals()
         self.signals.progress.connect(self.update_progress)
@@ -657,7 +1825,9 @@ class VidDownloaderApp(QWidget):
         self.signals.all_finished.connect(self.on_all_downloads_finished)
         self.signals.search_finished.connect(self.on_search_finished)
         self.signals.playlist_ready.connect(self.on_playlist_ready)
+        self.signals.user_playlist_ready.connect(self.on_user_playlist_ready)
         self.signals.play_failed.connect(self.on_play_failed)
+        self.playlist_store = PlaylistStore()
         self.is_loading_album_play = False
         self.mpv_process = None
         self.last_album_key = None
@@ -764,32 +1934,47 @@ class VidDownloaderApp(QWidget):
             app.setPalette(p)
         else: # Terang (Default)
             app.setPalette(app.style().standardPalette())
+        from PyQt6.QtGui import QFont
+        app.setFont(QFont("Segoe UI", 10))
+        app.setStyleSheet(build_stylesheet(theme_name))
 
     def setup_ui(self):
-        main_layout = QVBoxLayout()
-        main_layout.setContentsMargins(20, 20, 20, 20)
-        main_layout.setSpacing(15)
+        self.setObjectName("mainWindow")
+        main_layout = QVBoxLayout(self)
+        main_layout.setContentsMargins(22, 20, 22, 18)
+        main_layout.setSpacing(12)
 
+        header_layout = QVBoxLayout()
+        header_layout.setSpacing(2)
         title_label = QLabel(self.tr("title"))
-        font = title_label.font()
-        font.setPointSize(18)
-        font.setBold(True)
-        title_label.setFont(font)
-        title_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        main_layout.addWidget(title_label)
+        title_label.setObjectName("titleLabel")
+        subtitle_label = QLabel(self.tr("subtitle"))
+        subtitle_label.setObjectName("subtitleLabel")
+        header_layout.addWidget(title_label)
+        header_layout.addWidget(subtitle_label)
+        main_layout.addLayout(header_layout)
 
         hint_key = "search_hint_album" if self.search_mode == "album" else "search_hint_single"
         self.url_label = QLabel(self.tr(hint_key))
+        self.url_label.setObjectName("hintLabel")
         main_layout.addWidget(self.url_label)
-        
+
         url_layout = QHBoxLayout()
+        url_layout.setSpacing(10)
         self.url_entry = QLineEdit()
+        self.url_entry.setObjectName("searchInput")
+        self.url_entry.setPlaceholderText(self.tr("search_placeholder"))
+        self.url_entry.setMinimumHeight(40)
+        self.url_entry.setClearButtonEnabled(True)
         self.url_entry.returnPressed.connect(self.perform_search_or_resolve)
         self.url_entry.textChanged.connect(self.update_play_button_text)
         self.url_entry.installEventFilter(self)
         url_layout.addWidget(self.url_entry)
 
         self.search_button = QPushButton(self.tr("search_btn"))
+        self.search_button.setObjectName("primaryButton")
+        self.search_button.setMinimumHeight(40)
+        self.search_button.setMinimumWidth(132)
         self.search_button.clicked.connect(self.perform_search_or_resolve)
         url_layout.addWidget(self.search_button)
         main_layout.addLayout(url_layout)
@@ -797,47 +1982,62 @@ class VidDownloaderApp(QWidget):
         from PyQt6.QtWidgets import QAbstractItemView
         self.results_list = QListWidget()
         self.results_list.setSelectionMode(QAbstractItemView.SelectionMode.ExtendedSelection)
+        self.results_list.setMinimumHeight(240)
+        self.results_list.setSpacing(2)
         self.results_list.itemActivated.connect(self.on_list_item_activated)
         self.results_list.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
         self.results_list.customContextMenuRequested.connect(self.show_context_menu)
         self.results_list.itemSelectionChanged.connect(self.update_play_button_text)
-        main_layout.addWidget(self.results_list)
+        main_layout.addWidget(self.results_list, 1)
 
+        self.status_label = QLabel("")
+        self.status_label.setObjectName("statusLabel")
+        self.status_label.setAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter)
+        main_layout.addWidget(self.status_label)
+
+        action_row = QHBoxLayout()
+        action_row.setSpacing(10)
         self.play_button = QPushButton(self.tr("play_btn"))
-        font = self.play_button.font()
-        font.setPointSize(12)
-        font.setBold(True)
-        self.play_button.setFont(font)
-        self.play_button.setMinimumHeight(40)
+        self.play_button.setObjectName("primaryButton")
+        self.play_button.setMinimumHeight(46)
         self.play_button.setEnabled(False)
         self.play_button.clicked.connect(self.play_current_selection)
-        main_layout.addWidget(self.play_button)
+        action_row.addWidget(self.play_button, 1)
 
         self.download_button = QPushButton(self.tr("download_btn", self.current_format, self.current_quality))
-        font = self.download_button.font()
-        font.setPointSize(12)
-        font.setBold(True)
-        self.download_button.setFont(font)
-        self.download_button.setMinimumHeight(40)
+        self.download_button.setObjectName("downloadButton")
+        self.download_button.setMinimumHeight(46)
         self.download_button.clicked.connect(self.start_download)
-        main_layout.addWidget(self.download_button)
+        action_row.addWidget(self.download_button, 1)
+        main_layout.addLayout(action_row)
+
+        playlist_row = QHBoxLayout()
+        playlist_row.setSpacing(10)
+        self.add_playlist_button = QPushButton(self.tr("playlist_add_btn"))
+        self.add_playlist_button.setObjectName("linkButton")
+        self.add_playlist_button.setMinimumHeight(32)
+        self.add_playlist_button.setEnabled(False)
+        self.add_playlist_button.clicked.connect(self.add_selected_to_playlist)
+        playlist_row.addWidget(self.add_playlist_button, 1)
+
+        self.my_playlists_button = QPushButton(self.tr("playlist_my_btn"))
+        self.my_playlists_button.setObjectName("linkButton")
+        self.my_playlists_button.setMinimumHeight(32)
+        self.my_playlists_button.clicked.connect(self.open_playlist_manager)
+        playlist_row.addWidget(self.my_playlists_button, 1)
+        main_layout.addLayout(playlist_row)
 
         self.progress_bar = QProgressBar()
         self.progress_bar.setValue(0)
         self.progress_bar.hide()
         main_layout.addWidget(self.progress_bar)
 
-        self.status_label = QLabel("")
-        self.status_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        main_layout.addWidget(self.status_label)
-
-        main_layout.addStretch()
-        self.setLayout(main_layout)
-
         QWidget.setTabOrder(self.url_entry, self.search_button)
         QWidget.setTabOrder(self.search_button, self.results_list)
         QWidget.setTabOrder(self.results_list, self.play_button)
         QWidget.setTabOrder(self.play_button, self.download_button)
+        QWidget.setTabOrder(self.download_button, self.add_playlist_button)
+        QWidget.setTabOrder(self.add_playlist_button, self.my_playlists_button)
 
     def eventFilter(self, source, event):
         # Quick jump to results list or format menu using Down arrow
@@ -857,6 +2057,12 @@ class VidDownloaderApp(QWidget):
         if event.modifiers() == Qt.KeyboardModifier.ControlModifier and event.key() == Qt.Key.Key_M:
             new_mode = "album" if self.search_mode == "single" else "single"
             self.set_search_mode(new_mode)
+            return
+
+        # Pintasan Ctrl+Shift+P untuk menambah pilihan ke playlist
+        if (event.modifiers() == (Qt.KeyboardModifier.ControlModifier | Qt.KeyboardModifier.ShiftModifier)
+                and event.key() == Qt.Key.Key_P):
+            self.add_selected_to_playlist()
             return
 
         if event.key() == Qt.Key.Key_Escape:
@@ -974,7 +2180,7 @@ class VidDownloaderApp(QWidget):
         self.status_label.setText(self.tr("status_found", len(entries)))
         from PyQt6.QtCore import QSize
         from PyQt6.QtGui import QIcon, QPixmap
-        self.results_list.setIconSize(QSize(120, 90))
+        self.results_list.setIconSize(QSize(96, 54))
         
         for item in entries:
             if not item: continue
@@ -1001,7 +2207,7 @@ class VidDownloaderApp(QWidget):
                 pixmap = QPixmap()
                 pixmap.loadFromData(thumb_bytes)
                 if not pixmap.isNull():
-                    list_item.setIcon(QIcon(pixmap.scaled(120, 90, Qt.AspectRatioMode.KeepAspectRatio, Qt.TransformationMode.SmoothTransformation)))
+                    list_item.setIcon(QIcon(pixmap.scaled(96, 54, Qt.AspectRatioMode.KeepAspectRatio, Qt.TransformationMode.SmoothTransformation)))
             
             self.results_list.addItem(list_item)
             
@@ -1023,7 +2229,16 @@ class VidDownloaderApp(QWidget):
             self.results_list.scrollToTop()
         self.update_play_button_text()
 
+    def select_item_at(self, position):
+        """Pastikan menu konteks bekerja pada baris yang diklik, bukan pilihan lama."""
+        item = self.results_list.itemAt(position)
+        if item is not None and not item.isSelected():
+            self.results_list.clearSelection()
+            self.results_list.setCurrentItem(item)
+        return item
+
     def show_context_menu(self, position):
+        self.select_item_at(position)
         from PyQt6.QtWidgets import QMenu
         from PyQt6.QtGui import QAction
         menu = QMenu(self)
@@ -1039,6 +2254,10 @@ class VidDownloaderApp(QWidget):
             play_audio_action = QAction(self.tr("play_audio_only"), self)
             play_audio_action.triggered.connect(lambda: self.play_selected_items(video_mode=False))
             play_menu.addAction(play_audio_action)
+
+            add_playlist_action = QAction(self.tr("menu_add_playlist"), self)
+            add_playlist_action.triggered.connect(self.add_selected_to_playlist)
+            menu.addAction(add_playlist_action)
             menu.addSeparator()
 
             copy_action = QAction(self.tr("menu_copy_link"), self)
@@ -1152,7 +2371,7 @@ class VidDownloaderApp(QWidget):
         donate_action.triggered.connect(self.show_donate_dialog)
         info_menu.addAction(donate_action)
 
-        menu.exec(self.results_list.mapToGlobal(position))
+        menu.exec(self.results_list.viewport().mapToGlobal(position))
 
     def show_help_dialog(self):
         title = "Bantuan & Pintasan" if self.current_lang == "id" else "Help & Shortcuts"
@@ -1163,6 +2382,7 @@ class VidDownloaderApp(QWidget):
                 "- Format & Kualitas: Mendukung Video MP4, Audio MP3 (hingga 320kbps), dan WAV Uncompressed PCM (16-bit CD & 24-bit Hi-Res).\n"
                 "- Antrean Unduhan: Tombol unduh selalu aktif sehingga Anda dapat terus menambahkan lagu/album baru saat unduhan lain sedang berjalan.\n"
                 "- Tombol Putar: Putar lagu terpilih, beberapa lagu sekaligus, atau langsung Putar Album dari daftar album.\n\n"
+                "- Playlist: Klik kanan lagu atau album lalu pilih Tambah ke Playlist, atau tekan tombol Playlist Saya untuk memutar dan mengatur urutan. Playlist tersimpan permanen.\n\n"
                 "PINTASAN PEMUTAR (PLAYER SHORTCUTS):\n"
                 "- 1 : Transpose Turun (-1 semitone)\n"
                 "- 2 : Transpose Normal (0 semitone)\n"
@@ -1180,6 +2400,9 @@ class VidDownloaderApp(QWidget):
                 "- Esc / Q : Tutup Pemutar\n\n"
                 "PINTASAN UTAMA:\n"
                 "- Ctrl+M : Beralih Mode Pencarian.\n"
+                "- Ctrl+Shift+P : Tambah pilihan ke playlist.\n"
+                "- Enter / Ctrl+Enter : Di Playlist Saya, putar item terpilih saja.\n"
+                "  Di pemutar: H membacakan daftar pintasan.\n"
                 "- Panah Bawah : Dari kotak pencarian langsung ke daftar hasil.\n"
                 "- Enter : Putar video lagu terpilih.") if self.current_lang == "id" else (
                 "MAIN FEATURES:\n"
@@ -1188,6 +2411,7 @@ class VidDownloaderApp(QWidget):
                 "- Search Mode: 'Single Track' or 'Full Album' via Context Menu or Ctrl+M.\n"
                 "- Format & Quality: MP4, MP3, and WAV Lossless PCM.\n"
                 "- Play Button: Play the selected song, multiple selections, or Play Album directly from the album list.\n\n"
+                "- Playlists: Right-click a song or album and choose Add to Playlist, or use the My Playlists button to play and reorder. Playlists are saved permanently.\n\n"
                 "PLAYER SHORTCUTS:\n"
                 "- 1 / 2 / 3 : Transpose Down / Normal / Up\n"
                 "- S / D / F : Slow (0.5x) / Normal (1.0x) / Fast (2.0x)\n"
@@ -1198,7 +2422,8 @@ class VidDownloaderApp(QWidget):
                 "- \\ : Clear Loop\n"
                 "- R : Repeat Toggle\n"
                 "- G / A : Next / Previous Track\n"
-                "- Esc / Q : Close Player")
+                "- Esc / Q : Close Player\n"
+                "- Enter / Ctrl+Enter : In My Playlists, play only the selected item.")
         from PyQt6.QtWidgets import QMessageBox
         QMessageBox.information(self, title, text)
 
@@ -1242,6 +2467,7 @@ class VidDownloaderApp(QWidget):
         self.search_button.setText(self.tr("search_btn"))
         self.update_download_button_text()
         self.update_play_button_text()
+        self.update_playlist_buttons()
         if self.status_label.text() == "Mencari..." or self.status_label.text() == "Searching...":
             self.status_label.setText(self.tr("search_searching"))
 
@@ -1425,12 +2651,14 @@ del "%~f0"
         if getattr(self, 'is_loading_album_play', False):
             self.play_button.setText(self.tr("loading_album_play"))
             self.play_button.setEnabled(False)
+            self.update_playlist_buttons()
             return
         selected = self.results_list.selectedItems()
         if not selected:
             has_link = bool(self.url_entry.text().strip())
             self.play_button.setText(self.tr("play_btn"))
             self.play_button.setEnabled(has_link)
+            self.update_playlist_buttons()
             return
         if len(selected) > 1:
             self.play_button.setText(self.tr("play_selection_btn"))
@@ -1439,6 +2667,117 @@ del "%~f0"
             is_album = isinstance(data, dict) and data.get('__is_ytmusic_album')
             self.play_button.setText(self.tr("play_album_btn") if is_album else self.tr("play_btn"))
         self.play_button.setEnabled(True)
+        self.update_playlist_buttons()
+
+    def update_playlist_buttons(self):
+        if not hasattr(self, 'add_playlist_button'):
+            return
+        selected = self.results_list.selectedItems()
+        self.add_playlist_button.setText(self.tr("playlist_add_btn"))
+        self.my_playlists_button.setText(self.tr("playlist_my_btn"))
+        self.add_playlist_button.setEnabled(bool(selected))
+
+    def speak(self, text):
+        return speak(text)
+
+    def selected_playlist_items(self):
+        items = []
+        for row_item in self.results_list.selectedItems():
+            data = row_item.data(Qt.ItemDataRole.UserRole)
+            entry = playlist_item_from_result(data)
+            if entry is not None:
+                items.append(entry)
+        return items
+
+    def add_selected_to_playlist(self):
+        items = self.selected_playlist_items()
+        if not items:
+            message = self.tr("playlist_select_first")
+            self.status_label.setText(message)
+            self.speak(message)
+            return
+        self.playlist_store.load()
+        dialog = PlaylistPickerDialog(self.playlist_store, self.tr, self.speak, self)
+        if dialog.exec() != QDialog.DialogCode.Accepted:
+            return
+        playlist = dialog.selected_playlist()
+        if playlist is None:
+            return
+        added = 0
+        duplicates = 0
+        try:
+            for entry in items:
+                result = self.playlist_store.add_item(playlist["id"], entry)
+                if result == "added":
+                    added += 1
+                elif result == "duplicate":
+                    duplicates += 1
+        except OSError as exc:
+            message = self.tr("playlist_save_failed", exc)
+            self.status_label.setText(message)
+            self.speak(message)
+            return
+        if added == 1:
+            message = self.tr("playlist_added_one", playlist["name"])
+        elif added > 1:
+            message = self.tr("playlist_added", added, playlist["name"])
+        else:
+            message = self.tr("playlist_nothing_added")
+        if duplicates:
+            message = f"{message} {self.tr('playlist_duplicates', duplicates, playlist['name'])}"
+        self.status_label.setText(message)
+        self.speak(message)
+
+    def open_playlist_manager(self):
+        self.playlist_store.load()
+        dialog = PlaylistManagerDialog(self.playlist_store, self.tr, self.speak,
+                                       self.play_playlist_items, self)
+        dialog.exec()
+
+    def play_playlist_items(self, items, name):
+        if not items:
+            message = self.tr("playlist_empty_items")
+            self.status_label.setText(message)
+            self.speak(message)
+            return
+        self.status_label.setText(self.tr("playlist_loading"))
+        threading.Thread(target=self.bg_build_playlist_urls, args=(items, name), daemon=True).start()
+
+    def bg_build_playlist_urls(self, items, name):
+        try:
+            urls = []
+            yt = None
+            for entry in items:
+                if entry.get("kind") == "album":
+                    browse_id = entry.get("browse_id")
+                    if not browse_id:
+                        continue
+                    if yt is None:
+                        from ytmusicapi import YTMusic
+                        yt = YTMusic()
+                    album = yt.get_album(browse_id)
+                    for track in order_album_tracks(album.get("tracks", [])):
+                        vid = track.get("videoId")
+                        if vid:
+                            urls.append(f"https://music.youtube.com/watch?v={vid}")
+                else:
+                    url = entry.get("url") or (
+                        f"https://www.youtube.com/watch?v={entry.get('video_id')}"
+                        if entry.get("video_id") else ""
+                    )
+                    if url:
+                        urls.append(url)
+            if not urls:
+                raise RuntimeError("playlist tidak memiliki lagu yang bisa diputar")
+            self.signals.user_playlist_ready.emit(urls, name)
+        except Exception as exc:
+            self.signals.play_failed.emit(str(exc)[:120])
+
+    def on_user_playlist_ready(self, urls, name):
+        message = self.tr("playing_playlist", name)
+        self.status_label.setText(message)
+        self.speak(message)
+        self._open_player(urls, video_mode=True, label=f"playlist:{name}")
 
     def play_current_selection(self):
         selected = self.results_list.selectedItems()
@@ -1456,6 +2795,7 @@ del "%~f0"
                 browse_id = data.get('browseId')
                 album_title = data.get('title') or selected[0].text()
                 if browse_id:
+                    self._write_play_log("(auto)", True, [], f"request-album:{album_title}", [])
                     self.is_loading_album_play = True
                     self.update_play_button_text()
                     self.status_label.setText(self.tr("loading_album_play"))
@@ -1504,12 +2844,12 @@ del "%~f0"
         self.is_loading_album_play = False
         self.update_play_button_text()
         self.status_label.setText(self.tr("playing_album", album_title))
-        self._open_player(urls, video_mode=True)
+        self._open_player(urls, video_mode=True, label=f"album:{album_title}")
 
     def on_play_failed(self, message):
         self.is_loading_album_play = False
         self.update_play_button_text()
-        self.status_label.setText(self.tr("play_album_failed", message))
+        self.status_label.setText(self.tr("play_failed", message))
 
     def play_selected_items(self, video_mode=True):
         selected_items = self.results_list.selectedItems()
@@ -1530,7 +2870,19 @@ del "%~f0"
 
         self._open_player(urls_to_play, video_mode)
 
-    def _open_player(self, urls_to_play, video_mode=True):
+    def _write_play_log(self, mpv_exe, video_mode, urls, label, stopped):
+        try:
+            path = os.path.join(tempfile.gettempdir(), "VidDownloader_play.log")
+            with open(path, "a", encoding="utf-8") as log:
+                stamp = datetime.now().isoformat(timespec="seconds")
+                log.write(f"{stamp} mode={'video' if video_mode else 'audio'} "
+                          f"count={len(urls)} label={label!r} stopped={stopped}\n")
+                for url in list(urls)[:5]:
+                    log.write(f"    {url}\n")
+        except OSError:
+            pass
+
+    def _open_player(self, urls_to_play, video_mode=True, label=None):
         # Check MPV karaoke engine with real-time transpose
         base_dir = getattr(sys, '_MEIPASS', os.path.dirname(os.path.abspath(__file__)))
         mpv_candidates = [
@@ -1570,17 +2922,39 @@ del "%~f0"
                 "--demuxer-readahead-secs=10"
             ])
 
+            # Disable mpv's automatic script scan, then load exactly one copy.
+            # Auto-load plus an explicit --script registers every key twice.
+            mpv_cmd.append("--load-scripts=no")
+            mpv_cmd.append(f"--script-opts=vd-lang={self.current_lang}")
+            state_path = default_player_state_path()
+            try:
+                os.makedirs(os.path.dirname(state_path), exist_ok=True)
+            except OSError:
+                pass
+            mpv_cmd.append(f"--script-opts=vd-state={state_path}")
             if os.path.exists(script_path):
                 mpv_cmd.append(f"--script={script_path}")
+            else:
+                self.status_label.setText("Peringatan: transpose.lua tidak ditemukan")
 
             mpv_cmd.extend(urls_to_play)
 
             try:
+                stopped = []
                 if self.mpv_process is not None and self.mpv_process.poll() is None:
+                    old_pid = self.mpv_process.pid
                     try:
                         self.mpv_process.terminate()
+                        self.mpv_process.wait(timeout=3)
                     except Exception:
-                        pass
+                        try:
+                            self.mpv_process.kill()
+                            self.mpv_process.wait(timeout=2)
+                        except Exception:
+                            pass
+                    stopped.append(old_pid)
+                stopped.extend(terminate_processes_by_path(mpv_exe))
+                self._write_play_log(mpv_exe, video_mode, urls_to_play, label, stopped)
                 self.mpv_process = subprocess.Popen(mpv_cmd)
                 status_txt = "Memutar Video..." if video_mode else "Memutar Audio Saja..."
                 self.status_label.setText(status_txt if self.current_lang == "id" else ("Playing Video..." if video_mode else "Playing Audio..."))
