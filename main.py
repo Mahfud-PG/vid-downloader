@@ -1638,7 +1638,6 @@ class VidDownloaderApp(QWidget):
             "no_update_msg": "Anda sudah menggunakan versi terbaru Vid Downloader (v{}).",
             "playlist_add_btn": "Tambah ke Playlist",
             "playlist_my_btn": "Playlist Saya",
-            "menu_add_playlist": "Tambah ke Playlist...",
             "playlist_picker_title": "Tambah ke Playlist",
             "playlist_picker_label": "Pilih playlist tujuan, lalu pilih Tambah:",
             "playlist_new_btn": "Playlist Baru...",
@@ -1734,7 +1733,6 @@ class VidDownloaderApp(QWidget):
             "no_update_msg": "You are already using the latest version of Vid Downloader (v{}).",
             "playlist_add_btn": "Add to Playlist",
             "playlist_my_btn": "My Playlists",
-            "menu_add_playlist": "Add to Playlist...",
             "playlist_picker_title": "Add to Playlist",
             "playlist_picker_label": "Choose a playlist, then select Add:",
             "playlist_new_btn": "New Playlist...",
@@ -2254,10 +2252,6 @@ class VidDownloaderApp(QWidget):
             play_audio_action = QAction(self.tr("play_audio_only"), self)
             play_audio_action.triggered.connect(lambda: self.play_selected_items(video_mode=False))
             play_menu.addAction(play_audio_action)
-
-            add_playlist_action = QAction(self.tr("menu_add_playlist"), self)
-            add_playlist_action.triggered.connect(self.add_selected_to_playlist)
-            menu.addAction(add_playlist_action)
             menu.addSeparator()
 
             copy_action = QAction(self.tr("menu_copy_link"), self)
