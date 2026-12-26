@@ -6,7 +6,9 @@
 
 ## Fitur Utama
 
-- **Pencarian Cepat & Langsung:** Cari video cukup dengan mengetik judul lagu/video atau menempelkan URL YouTube.
+- **Pencarian Cepat & Langsung:** Cari video cukup dengan mengetik judul lagu/video atau menempelkan URL YouTube, TikTok, atau Instagram.
+- **Popup Tautan Clipboard:** Begitu link YouTube/TikTok/Instagram disalin, popup **Unduh / Putar / Tutup** muncul saat Anda kembali ke aplikasi—kotak pencarian tetap bersih.
+- **Output Audio:** Pilih speaker internal, headphone, atau soundcard eksternal (mis. BEHRINGER) lewat klik kanan → Pengaturan → Output Audio, bisa berpindah saat lagu sedang berputar.
 - **Format & Kualitas Fleksibel:** Unduh dalam format Video (MP4) hingga resolusi 1080p, atau Audio (MP3) jernih hingga 320kbps.
 - **Pemutar Bawaan (Preview):** Dengarkan atau tonton langsung video sebelum memutuskan untuk mengunduhnya.
 - **Tombol Putar:** Putar lagu terpilih, beberapa lagu sekaligus, atau langsung Putar Album dari daftar album.

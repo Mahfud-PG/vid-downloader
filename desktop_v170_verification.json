@@ -1,0 +1,22 @@
+{
+  "source": "E:\\antigravity\\vid downloader\\dist-1.7.0\\VidDownloader.exe",
+  "desktop": "C:\\Users\\mahfud pg\\Desktop\\Vid Downloader.exe",
+  "sha256_source": "609e4658e1ac97a8122d6c74eda914f95d09f15dd857fefa7fbd3741c7ce06b6",
+  "bytes_source": 174463682,
+  "desktop_existed": true,
+  "sha256_desktop_before": "e45e6c36cbebe5cf11f89cb263c05f186bd1d54d6345a6e36d4e111058ebe1bf",
+  "bytes_desktop_before": 174463982,
+  "backup": "E:\\antigravity\\vid downloader\\backups\\desktop_before_v170_20261227_041956.exe",
+  "copied": true,
+  "sha256_desktop_after": "609e4658e1ac97a8122d6c74eda914f95d09f15dd857fefa7fbd3741c7ce06b6",
+  "bytes_desktop_after": 174463682,
+  "window": [
+    {
+      "title": "Vid Downloader",
+      "pid": 2556,
+      "hwnd": 4916366
+    }
+  ],
+  "exit_code": 0,
+  "settings_unchanged": true
+}

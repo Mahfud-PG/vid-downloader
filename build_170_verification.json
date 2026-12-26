@@ -1,0 +1,72 @@
+{
+  "exe": "E:\\antigravity\\vid downloader\\dist-1.7.0\\VidDownloader.exe",
+  "sha256": "609e4658e1ac97a8122d6c74eda914f95d09f15dd857fefa7fbd3741c7ce06b6",
+  "bytes": 174463682,
+  "language": "en",
+  "expected_popup_title": "Link Detected - YouTube",
+  "test_url": "https://www.youtube.com/watch?v=dQw4w9WgXcQ",
+  "main_window_found": true,
+  "popup_window_found": true,
+  "app_pid": 5412,
+  "uia_popup_stderr": "",
+  "popup_uia": {
+    "class": "ClipboardLinkDialog",
+    "closed": true,
+    "name": "Link Detected - YouTube",
+    "found": true,
+    "texts": [
+      "YouTube",
+      "https://www.youtube.com/watch?v=dQw4w9WgXcQ",
+      "Choose an action:"
+    ],
+    "focused": "",
+    "buttons": [
+      "Play",
+      "Download",
+      "Close"
+    ]
+  },
+  "popup_default_focus": "",
+  "popup_closed_via_uia": true,
+  "uia_main_stderr": "",
+  "main_uia": {
+    "found": true,
+    "name": "Vid Downloader",
+    "edits": [
+      {
+        "name": "",
+        "class": "QLineEdit",
+        "value": ""
+      }
+    ]
+  },
+  "edit_values": [
+    ""
+  ],
+  "edit_names": [
+    ""
+  ],
+  "search_box_empty": true,
+  "exit_code": 0,
+  "settings_before": {
+    "theme": "('Terang', 1)",
+    "lang": "('en', 1)",
+    "search_mode": "('single', 1)",
+    "format": "('Audio (MP3)', 1)",
+    "quality": "('320kbps', 1)",
+    "download_path": "('C:/Users/mahfud pg/Music/vid downloader', 1)",
+    "audio_device_id": "('', 1)",
+    "audio_device_name": "('', 1)"
+  },
+  "settings_after": {
+    "theme": "('Terang', 1)",
+    "lang": "('en', 1)",
+    "search_mode": "('single', 1)",
+    "format": "('Audio (MP3)', 1)",
+    "quality": "('320kbps', 1)",
+    "download_path": "('C:/Users/mahfud pg/Music/vid downloader', 1)",
+    "audio_device_id": "('', 1)",
+    "audio_device_name": "('', 1)"
+  },
+  "settings_unchanged": true
+}

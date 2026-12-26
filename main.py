@@ -12,6 +12,7 @@ import re
 import shutil
 import uuid
 import ctypes
+import time
 from datetime import datetime
 from PyQt6.QtWidgets import (QApplication, QWidget, QVBoxLayout, QHBoxLayout, 
                              QLabel, QLineEdit, QPushButton, QComboBox, 
@@ -20,12 +21,12 @@ from PyQt6.QtWidgets import (QApplication, QWidget, QVBoxLayout, QHBoxLayout,
                              QInputDialog, QFrame)
 from PyQt6.QtCore import pyqtSignal, QObject, Qt, QEvent, QUrl, QSettings, QTimer, QThread
 from PyQt6.QtGui import QDesktopServices
-from PyQt6.QtMultimedia import QMediaPlayer, QAudioOutput
+from PyQt6.QtMultimedia import QMediaPlayer, QAudioOutput, QMediaDevices
 from PyQt6.QtMultimediaWidgets import QVideoWidget
 import yt_dlp
 import imageio_ffmpeg
 
-APP_VERSION = "1.6.0"
+APP_VERSION = "1.7.0"
 GITHUB_REPO = "Mahfud-PG/vid-downloader"
 
 def get_ffmpeg_path():
@@ -190,6 +191,102 @@ def video_id_from_url(url):
         vid = (qs.get("v") or [""])[0]
         return vid or None
     return None
+
+
+def detect_clipboard_link(text):
+    """Kembalikan (platform, url) kalau text persis URL dari YouTube, TikTok, atau Instagram."""
+    if not text or not isinstance(text, str):
+        return None
+    url = text.strip()
+    if not url or any(ch.isspace() for ch in url):
+        return None
+    try:
+        parsed = urllib.parse.urlparse(url)
+    except ValueError:
+        return None
+    if parsed.scheme not in ("http", "https"):
+        return None
+    host = (parsed.hostname or "").lower()
+    if host.startswith("www."):
+        host = host[4:]
+
+    if host == "youtu.be" or host in ("youtube.com", "m.youtube.com",
+                                      "music.youtube.com", "youtube-nocookie.com"):
+        if video_id_from_url(url):
+            return ("YouTube", url)
+        path = parsed.path or ""
+        query = urllib.parse.parse_qs(parsed.query)
+        if "list" in query and (path.startswith("/playlist") or host == "music.youtube.com"):
+            return ("YouTube", url)
+        return None
+
+    if host in ("tiktok.com", "m.tiktok.com", "vm.tiktok.com", "vt.tiktok.com"):
+        path = parsed.path or ""
+        if path and path != "/":
+            return ("TikTok", url)
+        return None
+
+    if host in ("instagram.com", "m.instagram.com", "instagr.am"):
+        path = (parsed.path or "").lower()
+        if any(path.startswith(prefix) for prefix in ("/p/", "/reel/", "/reels/", "/tv/", "/stories/")):
+            return ("Instagram", url)
+        return None
+
+    return None
+
+
+def find_mpv_exe():
+    """Cari mpv.exe bawaan (satu sumber untuk pemutar, daftar device, dan pengujian)."""
+    base_dir = getattr(sys, '_MEIPASS', os.path.dirname(os.path.abspath(__file__)))
+    candidates = [
+        os.path.join(base_dir, "tools", "mpv", "mpv.exe"),
+        os.path.join(os.path.dirname(sys.executable), "tools", "mpv", "mpv.exe"),
+        r"E:\antigravity\vid downloader\tools\mpv\mpv.exe"
+    ]
+    return next((cand for cand in candidates if os.path.exists(cand)), None)
+
+
+def parse_mpv_audio_device_list(output):
+    """Parse keluaran `mpv --audio-device=help` menjadi list (device_id, deskripsi)."""
+    devices = []
+    for line in (output or "").splitlines():
+        match = re.match(r"^\s*'([^']+)'\s*\((.*)\)\s*$", line)
+        if not match:
+            continue
+        device_id, description = match.group(1), match.group(2).strip()
+        if device_id in ("auto", "openal", "null") or not description:
+            continue
+        devices.append((device_id, description))
+    return devices
+
+
+def list_mpv_audio_devices(mpv_exe=None, timeout=5):
+    """Ambil daftar device keluaran audio yang dikenali mpv saat ini."""
+    mpv_exe = mpv_exe or find_mpv_exe()
+    if not mpv_exe:
+        return []
+    try:
+        proc = subprocess.run(
+            [mpv_exe, "--no-config", "--audio-device=help"],
+            capture_output=True, text=True, timeout=timeout,
+            encoding="utf-8", errors="replace",
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+        output = (proc.stdout or "") + "\n" + (proc.stderr or "")
+    except Exception:
+        return []
+    return parse_mpv_audio_device_list(output)
+
+
+def qt_device_to_mpv_id(qt_device):
+    """Petakan QAudioDevice ke ID device mpv (wasapi/{guid} di Windows)."""
+    try:
+        raw = bytes(qt_device.id()).decode("utf-8", "replace").strip("\x00 \r\n")
+    except Exception:
+        return ""
+    match = re.search(r"(\{[0-9a-fA-F-]{36}\})$", raw)
+    if match:
+        return "wasapi/" + match.group(1)
+    return ""
 
 
 def playlist_item_from_result(data):
@@ -572,7 +669,7 @@ class PlayerSignals(QObject):
     fetch_error = pyqtSignal(str)
 
 class CustomPlayerDialog(QDialog):
-    def __init__(self, youtube_urls, parent=None):
+    def __init__(self, youtube_urls, parent=None, audio_device_name=""):
         super().__init__(parent)
         self.setWindowTitle("Vid Downloader - Player")
         self.resize(800, 600)
@@ -584,6 +681,11 @@ class CustomPlayerDialog(QDialog):
         
         self.player = QMediaPlayer()
         self.audio_output = QAudioOutput()
+        if audio_device_name:
+            for device in QMediaDevices.audioOutputs():
+                if device.description() == audio_device_name:
+                    self.audio_output.setDevice(device)
+                    break
         self.player.setAudioOutput(self.audio_output)
         
         self.video_widget = QVideoWidget()
@@ -901,6 +1003,135 @@ def speak(text):
         return dll.nvdaController_speakText(str(text)) == 0
     except Exception:
         return False
+
+
+class MpvIPC:
+    """Klien IPC minimal untuk proses mpv lewat named pipe (Windows)."""
+
+    def __init__(self, pipe_path):
+        self.pipe_path = pipe_path
+        self._commands = queue.Queue()
+        self._stop = threading.Event()
+        self._thread = threading.Thread(target=self._run, daemon=True)
+        self._thread.start()
+
+    def _enqueue(self, args, holder):
+        if self._stop.is_set() or not self._thread.is_alive():
+            return False
+        self._commands.put((list(args), holder))
+        return True
+
+    def send(self, *args):
+        self._enqueue(args, None)
+
+    def request(self, *args, timeout=2.0):
+        """Kirim perintah dan tunggu respons mpv (dipakai untuk verifikasi)."""
+        holder = {"event": threading.Event(), "response": None}
+        if not self._enqueue(args, holder):
+            return None
+        holder["event"].wait(timeout)
+        return holder["response"]
+
+    def close(self):
+        self._stop.set()
+        self._commands.put(None)
+
+    def _run(self):
+        pipe = None
+        deadline = time.time() + 8
+        while time.time() < deadline and not self._stop.is_set():
+            try:
+                pipe = open(self.pipe_path, "r+b")
+                break
+            except OSError:
+                time.sleep(0.1)
+        if pipe is None:
+            return
+        request_id = 0
+        try:
+            while not self._stop.is_set():
+                try:
+                    item = self._commands.get(timeout=0.2)
+                except queue.Empty:
+                    continue
+                if item is None:
+                    break
+                cmd, holder = item
+                request_id += 1
+                payload = json.dumps({"command": cmd, "request_id": request_id}) + "\n"
+                try:
+                    pipe.write(payload.encode("utf-8"))
+                    pipe.flush()
+                    while True:
+                        line = pipe.readline()
+                        if not line:
+                            return
+                        try:
+                            obj = json.loads(line.decode("utf-8", "replace"))
+                        except Exception:
+                            continue
+                        if obj.get("request_id") == request_id:
+                            if holder is not None:
+                                holder["response"] = obj
+                                holder["event"].set()
+                            break
+                except Exception:
+                    return
+        finally:
+            try:
+                pipe.close()
+            except Exception:
+                pass
+
+
+class ClipboardLinkDialog(QDialog):
+    """Popup aksi untuk tautan YouTube/TikTok/Instagram yang baru disalin."""
+
+    def __init__(self, platform, url, lang="id", parent=None):
+        super().__init__(parent)
+        self.choice = "close"
+        self._id = lang != "en"
+        title = "Tautan Terdeteksi" if self._id else "Link Detected"
+        self.setWindowTitle(f"{title} - {platform}")
+        self.setModal(True)
+        self.setMinimumWidth(540)
+
+        layout = QVBoxLayout(self)
+        header = QLabel(platform)
+        font = header.font()
+        font.setBold(True)
+        font.setPointSize(font.pointSize() + 2)
+        header.setFont(font)
+        layout.addWidget(header)
+
+        link_label = QLabel(url)
+        link_label.setWordWrap(True)
+        link_label.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+        layout.addWidget(link_label)
+
+        hint = QLabel("Pilih tindakan:" if self._id else "Choose an action:")
+        layout.addWidget(hint)
+
+        button_row = QHBoxLayout()
+        self.play_button = QPushButton("Putar" if self._id else "Play")
+        self.download_button = QPushButton("Unduh" if self._id else "Download")
+        self.close_button = QPushButton("Tutup" if self._id else "Close")
+        for button in (self.play_button, self.download_button, self.close_button):
+            button.setAutoDefault(True)
+            button_row.addWidget(button)
+        layout.addLayout(button_row)
+
+        self.play_button.clicked.connect(lambda: self._choose("play"))
+        self.download_button.clicked.connect(lambda: self._choose("download"))
+        self.close_button.clicked.connect(lambda: self._choose("close"))
+        self.setTabOrder(self.play_button, self.download_button)
+        self.setTabOrder(self.download_button, self.close_button)
+        self.play_button.setDefault(True)
+        self.play_button.setFocus()
+
+    def _choose(self, choice):
+        self.choice = choice
+        self.accept()
 
 
 def playlist_error_message(tr, exc):
@@ -1589,7 +1820,7 @@ class VidDownloaderApp(QWidget):
     LANG = {
         "id": {
             "title": "Vid Downloader",
-            "subtitle": "Cari, putar, dan unduh dari YouTube. Playlist tersimpan otomatis.",
+            "subtitle": "Cari, putar, dan unduh dari YouTube, TikTok, dan Instagram. Playlist tersimpan otomatis.",
             "search_placeholder": "Tempel link atau ketik judul lagu, album, atau artis...",
             "search_hint": "Masukkan Judul Video/Lagu atau Link, lalu tekan Enter:",
             "search_hint_single": "Masukkan Judul Video/Lagu atau Link, lalu tekan Enter [Mode: Lagu Tunggal]:",
@@ -1621,6 +1852,16 @@ class VidDownloaderApp(QWidget):
             "menu_folder": "Ubah Folder Penyimpanan...",
             "menu_theme": "Tema",
             "menu_lang": "Bahasa",
+            "menu_audio_output": "Output Audio",
+            "audio_output_default": "Default Windows (Otomatis)",
+            "audio_output_default_short": "Default Windows",
+            "audio_output_changed": "Output audio: {}",
+            "audio_output_lost": "Perangkat audio {} terputus. Beralih ke {}.",
+            "link_detected_title": "Tautan Terdeteksi",
+            "link_detected_hint": "Pilih tindakan:",
+            "link_detect_download": "Unduh",
+            "link_detect_play": "Putar",
+            "link_detect_close": "Tutup",
             "menu_format": "Format Download",
             "menu_quality": "Kualitas Video",
             "audio_quality": "Kualitas Audio MP3",
@@ -1684,7 +1925,7 @@ class VidDownloaderApp(QWidget):
         },
         "en": {
             "title": "Vid Downloader",
-            "subtitle": "Search, play, and download from YouTube. Playlists save automatically.",
+            "subtitle": "Search, play, and download from YouTube, TikTok, and Instagram. Playlists save automatically.",
             "search_placeholder": "Paste a link or type a song, album, or artist...",
             "search_hint": "Enter Video/Song Title or Link, then press Enter:",
             "search_hint_single": "Enter Video/Song Title or Link, then press Enter [Mode: Single]:",
@@ -1716,6 +1957,16 @@ class VidDownloaderApp(QWidget):
             "menu_folder": "Change Download Folder...",
             "menu_theme": "Theme",
             "menu_lang": "Language",
+            "menu_audio_output": "Audio Output",
+            "audio_output_default": "Windows Default (Automatic)",
+            "audio_output_default_short": "Windows Default",
+            "audio_output_changed": "Audio output: {}",
+            "audio_output_lost": "Audio device {} disconnected. Switched to {}.",
+            "link_detected_title": "Link Detected",
+            "link_detected_hint": "Choose an action:",
+            "link_detect_download": "Download",
+            "link_detect_play": "Play",
+            "link_detect_close": "Close",
             "menu_format": "Download Format",
             "menu_quality": "Video Quality",
             "audio_quality": "MP3 Audio Quality",
@@ -1794,6 +2045,14 @@ class VidDownloaderApp(QWidget):
         self.current_format = self.settings.value("format", "Video (MP4)")
         self.current_quality = self.settings.value("quality", "1080p")
         self.current_pitch = 0 # Selalu mulai dari nada normal (0) setiap kali aplikasi dibuka agar pengguna tidak lupa
+        self.current_audio_device_id = self.settings.value("audio_device_id", "") or ""
+        self.current_audio_device_name = self.settings.value("audio_device_name", "") or ""
+        self._mpv_devices = []
+        self.mpv_ipc = None
+        self._last_clipboard_text = None
+        self._clipboard_dirty = True
+        self._clipboard_self_change = False
+        self._clipboard_own_text = None
         
         self.video_qualities = ["1080p", "720p", "480p", "Terbaik"]
         self.audio_qualities = ["320kbps", "128kbps"]
@@ -1830,6 +2089,11 @@ class VidDownloaderApp(QWidget):
         self.mpv_process = None
         self.last_album_key = None
 
+        self.media_devices = QMediaDevices(self)
+        self.media_devices.audioOutputsChanged.connect(self.on_audio_outputs_changed)
+        self._clipboard = QApplication.clipboard()
+        self._clipboard.dataChanged.connect(self._on_clipboard_data_changed)
+
         default_download_path = os.path.join(os.path.expanduser("~"), "Downloads", "vid downloader")
         self.download_path = self.settings.value("download_path", default_download_path)
         
@@ -1844,12 +2108,24 @@ class VidDownloaderApp(QWidget):
         self.apply_theme(self.current_theme)
 
         self.setup_ui()
-        self.auto_paste_clipboard()
+        self.refresh_mpv_audio_devices()
+        self._ensure_audio_device_available(announce=True)
+        QTimer.singleShot(600, self.auto_paste_clipboard)
 
         # Cek pembaruan di latar belakang secara hening setelah antarmuka muncul
         QTimer.singleShot(2500, lambda: self.check_for_updates(silent=True))
 
     def closeEvent(self, event):
+        try:
+            self._clipboard.dataChanged.disconnect(self._on_clipboard_data_changed)
+        except Exception:
+            pass
+        if self.mpv_ipc is not None:
+            try:
+                self.mpv_ipc.close()
+            except Exception:
+                pass
+            self.mpv_ipc = None
         if self.mpv_process is not None and self.mpv_process.poll() is None:
             try:
                 self.mpv_process.terminate()
@@ -1862,17 +2138,117 @@ class VidDownloaderApp(QWidget):
             self.auto_paste_clipboard()
         super().changeEvent(event)
 
-    def auto_paste_clipboard(self):
+    def _on_clipboard_data_changed(self):
+        self._clipboard_self_change = False
         try:
+            text = self._clipboard.text().strip()
+        except Exception:
+            text = ""
+        if self._clipboard_own_text is not None and text == self._clipboard_own_text:
+            self._clipboard_dirty = False
+            return
+        self._clipboard_own_text = None
+        self._clipboard_dirty = True
+
+    def auto_paste_clipboard(self):
+        """Tampilkan popup Unduh/Putar kalau clipboard berisi URL platform yang didukung.
+
+        Kotak pencarian tidak diisi otomatis; pengguna memilih aksi lewat popup.
+        """
+        try:
+            if QApplication.activeModalWidget() is not None:
+                return
             clipboard = QApplication.clipboard()
             text = clipboard.text().strip()
-            if text.startswith("http://") or text.startswith("https://"):
-                # Avoid overriding if user has already typed something else that is not empty
-                current_text = self.url_entry.text().strip()
-                if not current_text or current_text == text:
-                    self.url_entry.setText(text)
+            if not self._clipboard_dirty and text == self._last_clipboard_text:
+                return
+            self._clipboard_dirty = False
+            self._last_clipboard_text = text
+            detected = detect_clipboard_link(text)
+            if not detected:
+                return
+            platform, url = detected
+            dialog = ClipboardLinkDialog(platform, url, self.current_lang, self)
+            dialog.exec()
+            if dialog.choice == "download":
+                self._download_url_direct(url)
+            elif dialog.choice == "play":
+                self._open_player([url], video_mode=True)
         except Exception:
             pass
+
+    # ---------- Output audio ----------
+
+    def refresh_mpv_audio_devices(self):
+        self._mpv_devices = list_mpv_audio_devices()
+        return self._mpv_devices
+
+    def _default_audio_output_label(self):
+        try:
+            description = self.media_devices.defaultAudioOutput().description()
+            if description:
+                return description
+        except Exception:
+            pass
+        return self.tr("audio_output_default_short")
+
+    def _reset_audio_output_to_default(self):
+        self.current_audio_device_id = ""
+        self.current_audio_device_name = ""
+        self.settings.setValue("audio_device_id", "")
+        self.settings.setValue("audio_device_name", "")
+
+    def _ensure_audio_device_available(self, announce=False):
+        device_id = self.current_audio_device_id
+        if not device_id:
+            return True
+        if not any(dev_id == device_id for dev_id, _ in self._mpv_devices):
+            self.refresh_mpv_audio_devices()
+        if any(dev_id == device_id for dev_id, _ in self._mpv_devices):
+            return True
+        lost_name = self.current_audio_device_name or device_id
+        self._reset_audio_output_to_default()
+        message = self.tr("audio_output_lost", lost_name, self._default_audio_output_label())
+        self.status_label.setText(message)
+        if announce:
+            QTimer.singleShot(1200, lambda msg=message: self.speak(msg))
+        return False
+
+    def on_audio_outputs_changed(self):
+        try:
+            available_ids = set()
+            for device in self.media_devices.audioOutputs():
+                mpv_id = qt_device_to_mpv_id(device)
+                if mpv_id:
+                    available_ids.add(mpv_id)
+            self.refresh_mpv_audio_devices()
+            available_ids.update(dev_id for dev_id, _ in self._mpv_devices)
+            device_id = self.current_audio_device_id
+            if device_id and device_id not in available_ids:
+                lost_name = self.current_audio_device_name or device_id
+                self._reset_audio_output_to_default()
+                if self.mpv_ipc is not None:
+                    self.mpv_ipc.send("set_property", "audio-device", "auto")
+                message = self.tr("audio_output_lost", lost_name, self._default_audio_output_label())
+                self.status_label.setText(message)
+                self.speak(message)
+        except Exception:
+            pass
+
+    def set_audio_output(self, device_id, description=""):
+        self.current_audio_device_id = device_id or ""
+        self.current_audio_device_name = description if device_id else ""
+        self.settings.setValue("audio_device_id", self.current_audio_device_id)
+        self.settings.setValue("audio_device_name", self.current_audio_device_name)
+        if self.current_audio_device_id:
+            label = description or self.current_audio_device_id
+        else:
+            label = self.tr("audio_output_default_short")
+        message = self.tr("audio_output_changed", label)
+        self.status_label.setText(message)
+        self.speak(message)
+        if self.mpv_ipc is not None:
+            self.mpv_ipc.send("set_property", "audio-device", self.current_audio_device_id or "auto")
 
     def apply_theme(self, theme_name):
         from PyQt6.QtGui import QPalette, QColor
@@ -2295,7 +2671,22 @@ class VidDownloaderApp(QWidget):
                 action.setChecked(True)
             action.triggered.connect(lambda checked, code=l_code: self.change_lang(code))
             lang_menu.addAction(action)
-            
+
+        self.refresh_mpv_audio_devices()
+        audio_menu = settings_menu.addMenu(self.tr("menu_audio_output"))
+        default_output_action = QAction(self.tr("audio_output_default"), self)
+        default_output_action.setCheckable(True)
+        default_output_action.setChecked(not self.current_audio_device_id)
+        default_output_action.triggered.connect(lambda: self.set_audio_output("", ""))
+        audio_menu.addAction(default_output_action)
+        for dev_id, dev_desc in self._mpv_devices:
+            action = QAction(dev_desc, self)
+            action.setCheckable(True)
+            action.setChecked(self.current_audio_device_id == dev_id)
+            action.triggered.connect(
+                lambda checked, i=dev_id, d=dev_desc: self.set_audio_output(i, d))
+            audio_menu.addAction(action)
+
         menu.addSeparator()
         
         format_menu = menu.addMenu(self.tr("menu_format"))
@@ -2596,7 +2987,13 @@ del "%~f0"
         
         urls = [u for u in urls if u]
         if urls:
-            QApplication.clipboard().setText("\n".join(urls))
+            text = "\n".join(urls)
+            self._clipboard_own_text = text
+            self._last_clipboard_text = text
+            self._clipboard_dirty = False
+            self._clipboard_self_change = True
+            QApplication.clipboard().setText(text)
+            self._clipboard_self_change = False
             self.status_label.setText("Tersalin!" if self.current_lang == "id" else "Copied!")
 
 
@@ -2878,17 +3275,23 @@ del "%~f0"
 
     def _open_player(self, urls_to_play, video_mode=True, label=None):
         # Check MPV karaoke engine with real-time transpose
-        base_dir = getattr(sys, '_MEIPASS', os.path.dirname(os.path.abspath(__file__)))
-        mpv_candidates = [
-            os.path.join(base_dir, "tools", "mpv", "mpv.exe"),
-            os.path.join(os.path.dirname(sys.executable), "tools", "mpv", "mpv.exe"),
-            r"E:\antigravity\vid downloader\tools\mpv\mpv.exe"
-        ]
-        mpv_exe = next((cand for cand in mpv_candidates if os.path.exists(cand)), None)
+        mpv_exe = find_mpv_exe()
 
         if mpv_exe:
             tools_dir = os.path.dirname(mpv_exe)
             script_path = os.path.join(tools_dir, "scripts", "transpose.lua")
+
+            device_id = self.current_audio_device_id
+            if device_id and not any(dev_id == device_id for dev_id, _ in self._mpv_devices):
+                self.refresh_mpv_audio_devices()
+            if device_id and not any(dev_id == device_id for dev_id, _ in self._mpv_devices):
+                lost_name = self.current_audio_device_name or device_id
+                self._reset_audio_output_to_default()
+                message = self.tr("audio_output_lost", lost_name, self._default_audio_output_label())
+                self.status_label.setText(message)
+                self.speak(message)
+                device_id = ""
+
             mpv_cmd = [
                 mpv_exe,
                 "--force-window=yes",
@@ -2931,10 +3334,21 @@ del "%~f0"
             else:
                 self.status_label.setText("Peringatan: transpose.lua tidak ditemukan")
 
+            if device_id:
+                mpv_cmd.append(f"--audio-device={device_id}")
+            pipe_name = r"\\.\pipe\vid-downloader-mpv-" + uuid.uuid4().hex[:12]
+            mpv_cmd.append(f"--input-ipc-server={pipe_name}")
+
             mpv_cmd.extend(urls_to_play)
 
             try:
                 stopped = []
+                if self.mpv_ipc is not None:
+                    try:
+                        self.mpv_ipc.close()
+                    except Exception:
+                        pass
+                    self.mpv_ipc = None
                 if self.mpv_process is not None and self.mpv_process.poll() is None:
                     old_pid = self.mpv_process.pid
                     try:
@@ -2950,14 +3364,17 @@ del "%~f0"
                 stopped.extend(terminate_processes_by_path(mpv_exe))
                 self._write_play_log(mpv_exe, video_mode, urls_to_play, label, stopped)
                 self.mpv_process = subprocess.Popen(mpv_cmd)
+                self.mpv_ipc = MpvIPC(pipe_name)
                 status_txt = "Memutar Video..." if video_mode else "Memutar Audio Saja..."
                 self.status_label.setText(status_txt if self.current_lang == "id" else ("Playing Video..." if video_mode else "Playing Audio..."))
                 return
             except Exception as e:
+                self.mpv_ipc = None
                 print(f"Gagal menjalankan MPV: {e}")
 
         # Fallback to CustomPlayerDialog if MPV is not available
-        self.player_dialog = CustomPlayerDialog(urls_to_play, self)
+        self.player_dialog = CustomPlayerDialog(
+            urls_to_play, self, audio_device_name=self.current_audio_device_name)
         self.player_dialog.exec()
 
     def update_progress(self, percentage, message):
@@ -3011,6 +3428,34 @@ del "%~f0"
             self.download_path = folder
             self.settings.setValue("download_path", self.download_path)
 
+    def _enqueue_download_items(self, items_data):
+        """Masukkan daftar item ke antrean unduhan memakai format/kualitas/nada aktif."""
+        task = {
+            'items': items_data,
+            'format': self.current_format,
+            'quality': self.current_quality,
+            'pitch': self.current_pitch
+        }
+        self.download_queue.put(task)
+
+        # TOMBOL DOWNLOAD TETAP TERSEDIA DAN AKTIF SELURUH WAKTU
+        self.download_button.setEnabled(True)
+
+        if self.is_downloading:
+            q_size = self.download_queue.qsize()
+            self.status_label.setText(self.tr("queued_msg", q_size))
+            return
+
+        self.is_downloading = True
+        self.progress_bar.setValue(0)
+        self.progress_bar.show()
+        threading.Thread(target=self.queue_worker, daemon=True).start()
+
+    def _download_url_direct(self, url):
+        self._enqueue_download_items([
+            {'url': url, 'playlist_title': None, 'playlist_index': None, 'title': url}
+        ])
+
     def start_download(self):
         selected_items = self.results_list.selectedItems()
         items_data = []
@@ -3029,31 +3474,7 @@ del "%~f0"
                 else:
                     items_data.append({'url': data, 'playlist_title': None, 'playlist_index': None, 'title': item.text()})
 
-        format_choice = self.current_format
-        quality_choice = self.current_quality
-        pitch_choice = self.current_pitch
-
-        task = {
-            'items': items_data,
-            'format': format_choice,
-            'quality': quality_choice,
-            'pitch': pitch_choice
-        }
-
-        self.download_queue.put(task)
-        
-        # TOMBOL DOWNLOAD TETAP TERSEDIA DAN AKTIF SELURUH WAKTU
-        self.download_button.setEnabled(True)
-
-        if self.is_downloading:
-            q_size = self.download_queue.qsize()
-            self.status_label.setText(self.tr("queued_msg", q_size))
-            return
-
-        self.is_downloading = True
-        self.progress_bar.setValue(0)
-        self.progress_bar.show()
-        threading.Thread(target=self.queue_worker, daemon=True).start()
+        self._enqueue_download_items(items_data)
 
     def queue_worker(self):
         total_success = 0

@@ -1,6 +1,6 @@
 # Rencana Fitur: Pemilihan Output Audio (setelah v1.6.0)
 
-Status: **rencana, belum dikerjakan.**
+Status: **sudah diimplementasikan di v1.7.0** (lihat `rencana-1.7.0.md`).
 Tanggal dicatat: 12 Desember 2026.
 
 ## Tujuan
