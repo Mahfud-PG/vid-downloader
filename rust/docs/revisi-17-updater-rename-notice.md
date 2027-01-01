@@ -89,3 +89,27 @@ Tanggal: 1 Januari 2027. Melengkapi 5 butir terakhir checklist F, lalu rilis 2.0
   `target\release\vid-rust.exe`), 119.716.352 B, 1 Jan 21.53,
   SHA-256 `26ae82c9fac97fac65daa00278eb9838498fc2eab9ba6bbc8b2a72bcf073521b`.
 - `APP_VERSION` = `2.0.0`.
+
+## Uji alur update pengguna lama (v1.7.0 asli -> v2.0.0)
+
+- Exe v1.7.0 asli (SHA-256 `609e4658…`, diunduh dari release v1.7.0) dijalankan dari
+  folder temp dengan PATH bersih (seperti dibuka pengguna dari Explorer).
+- Dialog lama "Pembaruan Tersedia" menampilkan body rilis v2.0.0 (nama baru, folder
+  unduhan baru); Enter = Yes -> unduh v2.0.0 -> "Pembaruan berhasil diunduh!" ->
+  OK -> bat lama menyalin dan menjalankan exe baru.
+- Exe baru (masih bernama `VidDownloader.exe`) start, menyalin diri ke
+  `Vid-Access.exe`, menjalankan salinan itu, lalu menghapus `VidDownloader.exe`;
+  dialog "Selamat datang di Vid-Access" tampil (fokus OK), Enter menutupnya
+  (fokus kembali ke daftar hasil), registry `v2_notice_shown=1`.
+- Catatan lingkungan uji: menjalankan exe lama dari shell git-bash membuat `timeout`
+  di bat lama memanggil `timeout` GNU (PATH MSYS) sehingga bat tidak menunggu;
+  dengan PATH bersih (seperti pengguna biasa) alur berhasil penuh. Filter proses
+  perlu wildcard (`*oldtest2*`) karena path proses bisa panjang vs 8.3.
+
+## Rilis
+
+- Release GitHub `v2.0.0` (non-draft, non-prerelease, tag `v2.0.0` sudah di-push)
+  dengan satu asset `VidDownloader.exe` (119.716.352 B, digest `sha256:26ae82c9…`),
+  catatan rilis = `RELEASE_NOTES_2.0.0.md`.
+- Source Rust ikut di-commit di repo `Mahfud-PG/vid-downloader` folder `rust/`
+  (commit `bbcbe57`).
